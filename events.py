@@ -146,6 +146,7 @@ async def on_disconnect():
             color=discord.Color.orange(),
             timestamp=ended_at
         ))
+    await disconnect_log  # 保留參照直到送完，避免背景工作中途被回收。
 
 
 async def _send_outage_notice(channel, embed) -> bool:

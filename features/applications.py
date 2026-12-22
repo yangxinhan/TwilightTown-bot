@@ -503,8 +503,17 @@ async def dispatch_anonymous_report(
     if files_to_forward:
         send_kwargs["files"] = files_to_forward
 
-    await admin_channel.send(**send_kwargs)
-    await interaction.followup.send("您的檢舉已匿名送出，管理團隊將會進行處理，感謝您的回報。", ephemeral=True)
+    try:
+        await admin_channel.send(**send_kwargs)
+    except discord.HTTPException as e:
+        await interaction.followup.send("❌ 檢舉未送出：無法傳送至管理員頻道，請稍後重試或直接聯絡管理員。", ephemeral=True)
+        await bot_logging.send_log(f"❌ 匿名檢舉無法送達管理員頻道: {e}", "ERROR")
+        return False
+    try:
+        await interaction.followup.send("您的檢舉已匿名送出，管理團隊將會進行處理，感謝您的回報。", ephemeral=True)
+    except discord.HTTPException:
+        # 檢舉已送達，回覆失敗不代表未送出。
+        bot_logging.logger.warning("無法回覆匿名檢舉結果", exc_info=True)
     # 日誌不記錄對象，也不記錄誰開啟 /apply，避免由時間推測檢舉人。
     log_msg = f"⚠️ 收到一則匿名檢舉，附件數量：{len(files_to_forward)}"
     await bot_logging.send_log(log_msg, "WARNING")

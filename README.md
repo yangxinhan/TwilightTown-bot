@@ -126,7 +126,7 @@
      * **`/schedule view`** - 查詢指定日期的課表（需要日期）
      * **`/schedule edit`** [教師用] - 修改自己的課程
      * **`/schedule cancel`** [教師用] - 取消已排定的課程（只能取消自己的課程）
-   * **課程擁有者：** 以 Discord 使用者 ID 判定，更改暱稱不影響；尚未回填 ID 的舊課程無法以指令修改或取消。同一時段有多堂自己的課時，須以 `title`（必要時加 `etime`）指定要修改或取消的課程。
+   * **課程擁有者：** 以 Discord 使用者 ID 判定，更改暱稱不影響；尚未回填 ID 的舊課程無法以指令修改或取消。同一時段有多堂自己的課時，Bot 會列出課程編號，須以 `lesson_id` 指定要修改或取消的課程。
 
 4. **規則與指令查詢功能**
    * **指令：** `/rules`
@@ -240,7 +240,7 @@ python -m unittest discover -s tests -v
 離線測試不含真實資料庫。部署前可在測試用 MariaDB 驗證遷移、回復與並行鎖定；腳本只使用自己建立的暫存資料庫，不讀取 `.env`：
 
 ```bash
-TEST_DB_HOST=127.0.0.1 TEST_DB_USER=root python tests/mariadb_check.py
+TEST_DB_HOST=127.0.0.1 TEST_DB_USER=twilight_check python tests/mariadb_check.py
 ```
 
 加上 `--schema-file 檔案` 可改用正式環境的 `schedule` 結構測試，內容為 `SHOW CREATE TABLE` 輸出的 `CREATE TABLE` 敘述；含外鍵或引用其他資料表的結構會被拒絕。

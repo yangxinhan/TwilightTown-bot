@@ -5,7 +5,7 @@
 
     GRANT ALL ON `twilight\\_check\\_%`.* TO 'twilight_check'@'localhost';
 
-    TEST_DB_HOST=127.0.0.1 TEST_DB_USER=root python tests/mariadb_check.py
+    TEST_DB_HOST=127.0.0.1 TEST_DB_USER=twilight_check python tests/mariadb_check.py
 
 選用環境變數：TEST_DB_PORT（預設 3306）、TEST_DB_PASSWORD（未設定時會詢問）。
 選用參數：--schema-file 檔案，內容為正式環境 SHOW CREATE TABLE `schedule` 的 CREATE TABLE 敘述，
@@ -213,7 +213,7 @@ class MigrationChecks(CheckCase):
         before = lessons()
         run_file(MIGRATION)
         self.assertEqual(lessons(), [dict(row, teacher_id=None) for row in before])
-        column = query("SHOW COLUMNS FROM `schedule` LIKE 'teacher_id'")[0]
+        column = query("SHOW COLUMNS FROM `schedule` WHERE Field = 'teacher_id'")[0]
         self.assertRegex(column['Type'].lower(), r'^bigint(\(\d+\))? unsigned$')
         self.assertEqual(column['Null'], 'YES')
         index = query("SHOW INDEX FROM `schedule` WHERE Key_name = 'idx_schedule_date_stime'")
@@ -264,23 +264,24 @@ class StoreChecks(CheckCase):
         query('UPDATE schedule SET teacher_id = %s WHERE teacher_id IS NULL AND teacher = %s', (OWNER, 'teacher'))
         self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER)[0], results.OK)
 
-    def test_choosing_between_lessons_by_title_and_end_time(self):
+    def test_choosing_between_lessons_by_id(self):
         self.add()
-        self.add(etime='12:00')
-        self.add(title='中文課 🎓')
-        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER)[0], results.AMBIGUOUS)
-        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, title='Python')[0], results.AMBIGUOUS)
-        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, title='Python', etime='12:00')[0], results.OK)
-        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, title='中文課 🎓')[0], results.OK)
-        self.assertEqual([row['etime'] for row in lessons()], [timedelta(hours=11)])
-
-
-    def test_similar_lessons_are_not_merged(self):
-        self.add(title='Python')
         self.add(title=' Python')
-        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER)[0], results.AMBIGUOUS)
-        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, title='Python')[0], results.OK)
-        self.assertEqual([row['title'] for row in lessons()], [' Python'])
+        self.add(title='中文課 🎓')
+        # 新增指令會擋下完全相同的課程，舊資料仍可能存在。
+        query("""INSERT INTO schedule (date, stime, etime, title, description, teacher, teacher_id)
+                 SELECT date, stime, etime, title, 'other', teacher, teacher_id FROM schedule WHERE title = 'Python'""")
+        before = lessons()
+        self.assertEqual(len(before), 4)
+        status, choices = self.store.cancel_lesson(DATE, '10:00', OWNER)
+        self.assertEqual((status, [row['id'] for row in choices]), (results.AMBIGUOUS, [row['id'] for row in before]))
+        chosen = before[-1]
+        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OTHER, lesson_id=chosen['id'])[0], results.NOT_OWNER)
+        self.assertEqual(self.store.edit_lesson(DATE, '10:00', OWNER, lesson_id=chosen['id'],
+                                                new_description='changed')[0], results.OK)
+        self.assertEqual(lessons(), [*before[:-1], dict(chosen, description='changed')])
+        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, lesson_id=chosen['id'])[0], results.OK)
+        self.assertEqual(lessons(), before[:-1])
 
     def test_lessons_without_end_time_conflict(self):
         insert_legacy(etime=None)

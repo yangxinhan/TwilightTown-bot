@@ -23,7 +23,6 @@ import bot_logging
 import database
 import events
 import mariadb_check
-import schedule_store
 from features import schedule, tutoring
 from schedule_store import ScheduleStore
 
@@ -196,59 +195,60 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.edit(overlapping, new_stime='12:00', new_etime='13:30')
         self.assertIn('已成功修改', self.reply(overlapping))
 
-    async def test_shared_slot_picks_own_lesson_and_cancels_by_id(self):
+    async def test_lesson_id_picks_own_lesson_in_shared_slot(self):
         self.database.insert(teacher='other', teacher_id=31)
         self.database.insert(teacher='legacy', teacher_id=None, title='Old')
         self.database.insert()
         interaction = self.interaction()
-        await self.cancel(interaction, title='Python')
+        await self.cancel(interaction, lesson_id=3)
         self.assertIn('Python', self.reply(interaction))
         self.assertEqual([r['id'] for r in self.database.rows()], [1, 2])
 
-    async def test_several_own_lessons_need_a_title(self):
-        self.database.insert()
-        self.database.insert(title='Rust', etime='12:00')
-        before = self.database.rows()
-        for action in (self.edit, self.cancel):
-            interaction = self.interaction()
-            await action(interaction)
-            for text in ('多堂', 'Python', 'Rust', '12:00'):
-                self.assertIn(text, self.reply(interaction))
-        self.assertEqual(self.database.rows(), before)
-        await self.edit(self.interaction(), title='Rust', new_description='changed')
-        self.assertEqual([r['description'] for r in self.database.rows()], ['lesson', 'changed'])
-        unknown = self.interaction()
-        await self.cancel(unknown, title='Go')
-        self.assertIn('沒有找到課程', self.reply(unknown))
-        await self.cancel(self.interaction(), title='Rust')
-        self.assertEqual([r['title'] for r in self.database.rows()], ['Python'])
+    async def test_several_lessons_need_an_id_and_only_one_changes(self):
+        # Rows that used to be merged or could not be told apart.
+        for other in (dict(title='Rust'), dict(title=' Python'), dict(etime='12:00'), dict(etime=None), dict()):
+            with self.subTest(other=other):
+                self.database.raw.execute('UPDATE schedule SET teacher_id = 99')
+                self.database.insert(**other)
+                self.database.insert()
+                self.database.raw.execute("UPDATE schedule SET description = 'second\nline' WHERE id ="
+                                          " (SELECT MAX(id) FROM schedule)")
+                self.database.raw.commit()
+                before = self.database.rows()
+                first, second = before[-2:]
+                for action in (self.edit, self.cancel):
+                    interaction = self.interaction()
+                    await action(interaction)
+                    for text in ('多堂', 'lesson_id', f"`{first['id']}`", f"`{second['id']}`", 'second line'):
+                        self.assertIn(text, self.reply(interaction))
+                self.assertEqual(self.database.rows(), before)
+                edited = self.interaction()
+                await self.edit(edited, lesson_id=second['id'], new_description='changed')
+                self.assertIn('已成功修改', self.reply(edited))
+                self.assertEqual(self.database.rows(), [*before[:-1], dict(second, description='changed')])
+                await self.cancel(self.interaction(), lesson_id=second['id'])
+                self.assertEqual(self.database.rows(), before[:-1])
 
-    async def test_same_title_needs_end_time(self):
-        self.database.insert()
-        self.database.insert(etime='12:00')
-        interaction = self.interaction()
-        await self.cancel(interaction, title='Python')
-        self.assertIn('多堂', self.reply(interaction))
-        await self.cancel(self.interaction(), title='Python', etime='12:00')
-        self.assertEqual([r['etime'] for r in self.database.rows()], ['11:00'])
-
-    async def test_identical_lessons_can_still_be_cancelled(self):
-        self.database.insert()
+    async def test_lesson_id_cannot_reach_other_lessons(self):
         self.database.insert()
         self.database.insert(teacher='other', teacher_id=31)
-        await self.cancel(self.interaction())
-        self.assertEqual([r['teacher_id'] for r in self.database.rows()], [31])
+        self.database.insert(teacher='legacy', teacher_id=None)
+        self.database.insert(stime='12:00')
+        before = self.database.rows()
+        for lesson_id, answer in ((2, '只能'), (3, '管理員'), (4, '沒有找到課程'), (99, '沒有找到課程'), (0, '沒有找到課程')):
+            for action in (self.edit, self.cancel):
+                with self.subTest(lesson_id=lesson_id, action=action.__name__):
+                    interaction = self.interaction()
+                    await action(interaction, lesson_id=lesson_id)
+                    self.assertIn(answer, self.reply(interaction))
+        self.assertEqual(self.database.rows(), before)
 
-    async def test_identical_lessons_are_edited_together(self):
-        self.database.insert()
-        self.database.insert()
-        self.database.raw.execute("UPDATE schedule SET description = 'second' WHERE id = 2")
-        self.database.raw.commit()
+    async def test_long_choice_list_fits_one_message(self):
+        for _ in range(30):
+            self.database.insert(title='T' * 200)
         interaction = self.interaction()
-        await self.edit(interaction, new_stime='14:00')
-        self.assertIn('已成功修改', self.reply(interaction))
-        self.assertEqual([(r['stime'], r['description']) for r in self.database.rows()],
-                         [('14:00', 'lesson'), ('14:00', 'second')])
+        await self.cancel(interaction)
+        self.assertLessEqual(len(self.reply(interaction)), 2000)
 
     async def test_legacy_lesson_in_same_slot_requires_a_choice(self):
         self.database.insert(teacher_id=None, title='Old')
@@ -259,12 +259,7 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
             await action(interaction)
             for text in ('多堂', 'Old', 'Python'):
                 self.assertIn(text, self.reply(interaction))
-            legacy = self.interaction()
-            await action(legacy, title='Old')
-            self.assertIn('管理員', self.reply(legacy))
         self.assertEqual(self.database.rows(), before)
-        await self.cancel(self.interaction(), title='Python')
-        self.assertEqual([r['title'] for r in self.database.rows()], ['Old'])
 
     async def test_deadlock_is_retried_and_other_errors_are_not(self):
         for errno, attempts, saved in ((1213, 2, True), (1205, 1, False)):
@@ -300,50 +295,11 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('衝突', self.reply(interaction))
         self.assertEqual([r['stime'] for r in self.database.rows()], ['10:00', '12:00'])
 
-    async def test_titles_differing_in_spaces_are_separate_lessons(self):
-        self.database.insert()
-        self.database.insert(title=' Python')
-        before = self.database.rows()
-        for action in (self.edit, self.cancel):
-            interaction = self.interaction()
-            await action(interaction)
-            self.assertIn('多堂', self.reply(interaction))
-        self.assertEqual(self.database.rows(), before)
-        await self.edit(self.interaction(), title='Python', new_description='changed')
-        self.assertEqual([r['description'] for r in self.database.rows()], ['changed', 'lesson'])
-        await self.cancel(self.interaction(), title='Python')
-        self.assertEqual([r['title'] for r in self.database.rows()], [' Python'])
-        # Spaces the user cannot see do not prevent choosing the only match.
-        await self.cancel(self.interaction(), title='Python')
-        self.assertEqual(self.database.rows(), [])
-
-    async def test_end_times_differing_in_seconds_are_separate_lessons(self):
-        self.database.insert(etime='11:00:30')
-        self.database.insert(etime='11:00:00')
-        interaction = self.interaction()
-        await self.cancel(interaction)
-        self.assertIn('多堂', self.reply(interaction))
-        await self.cancel(self.interaction(), etime='11:00')
-        self.assertEqual([r['etime'] for r in self.database.rows()], ['11:00:30'])
-        await self.cancel(self.interaction(), etime='11:00')
-        self.assertEqual(self.database.rows(), [])
-
-    async def test_reply_counts_identical_lessons(self):
-        self.database.insert()
-        self.database.insert()
-        for action in (lambda i: self.edit(i, new_description='changed'), self.cancel):
-            interaction = self.interaction()
-            await action(interaction)
-            self.assertIn('2 筆', self.reply(interaction))
-
     async def test_writes_do_not_depend_on_server_isolation_level(self):
         for action in (self.add, self.edit, self.cancel):
             self.database.statements.clear()
             await action(self.interaction())
             self.assertEqual(self.database.statements[0], 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-
-    def test_end_time_matches_timedelta_columns(self):
-        self.assertEqual(schedule_store._seconds(timedelta(hours=9, minutes=5)), schedule_store._seconds('09:05'))
 
     async def test_write_failure_rolls_back_with_generic_reply(self):
         self.database.insert()

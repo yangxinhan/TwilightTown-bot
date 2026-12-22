@@ -103,22 +103,25 @@ async def report_schedule_db_error(interaction, action, error, *, connect_action
     await bot_logging.send_log(f"❌ {action}失敗: {error}", "ERROR")
 
 
+def lesson_choice(lesson):
+    """同時段課程的選項；換行與過長的內容會縮短。"""
+    title = " ".join(lesson['title'].split())[:50]
+    description = " ".join((lesson['description'] or '').split())[:40]
+    end = "未設定" if lesson['etime'] is None else format_lesson_time(lesson['etime'])
+    return f"• 編號 `{lesson['id']}`：「{title}」結束時間 {end}，內容：{description or '無'}"
+
+
 def schedule_refusal(status, verb, date, stime, lessons=None):
     """修改／取消被拒絕時的回覆。"""
     if status == schedule_results.AMBIGUOUS:
-        choices = "\n".join(f"• 「{lesson['title']}」（結束時間 {format_lesson_time(lesson['etime'])}）" for lesson in lessons)
+        choices = "\n".join(map(lesson_choice, lessons))
         return (f"❌ 在 {date} {stime} 有多堂課程，尚未{verb}任何課程。"
-                f"請加上 `title`（標題也相同時再加 `etime`）指定其中一堂：\n{choices}")[:2000]
+                f"請在 `lesson_id` 填入編號，指定其中一堂：\n{choices}")[:2000]
     if status == schedule_results.NOT_OWNER:
         return f"❌ 您只能{verb}自己的課程。"
     if status == schedule_results.OWNER_MISSING:
         return f"❌ 此時段有尚未登記擁有者 ID 的舊課程，請聯絡管理員回填後再{verb}。"
     return f"❌ 在 {date} {stime} 沒有找到課程。"
-
-
-def copies_note(lessons):
-    """內容相同的課程會一併處理，回覆時說明筆數。"""
-    return f"（相同課程共 {len(lessons)} 筆）" if len(lessons) > 1 else ""
 
 
 # 課表指令群組
@@ -218,13 +221,12 @@ async def view_schedule(interaction: discord.Interaction, date: str):
     new_etime="新的課程結束時間 (格式：HH:MM，留空則不改)",
     new_title="新的課程標題 (留空則不改)",
     new_description="新的課程內容說明 (留空則不改)",
-    title="要修改的課程標題 (同一時段有多堂自己的課時填寫)",
-    etime="要修改的課程結束時間 (格式：HH:MM，標題也相同時填寫)"
+    lesson_id="要修改的課程編號 (同一時段有多堂課時，依回覆的清單填寫)"
 )
 async def edit_class(interaction: discord.Interaction, date: str, stime: str,
                      new_date: str = None, new_stime: str = None, new_etime: str = None,
                      new_title: str = None, new_description: str = None,
-                     title: str = None, etime: str = None):
+                     lesson_id: int = None):
     if interaction.guild is None:
         await interaction.response.send_message("❌ 請在伺服器中使用此指令。", ephemeral=True)
         return
@@ -238,9 +240,6 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         # 驗證原始日期與時間格式
         datetime.strptime(date, "%Y-%m-%d")
         datetime.strptime(stime, "%H:%M")
-
-        if etime:
-            datetime.strptime(etime, "%H:%M")
 
         # 驗證新的日期與時間格式（如果提供）
         if new_date:
@@ -258,7 +257,7 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         status, lessons = await asyncio.to_thread(
             schedule_store.edit_lesson, date, stime, interaction.user.id,
             new_date=new_date, new_stime=new_stime, new_etime=new_etime,
-            new_title=new_title, new_description=new_description, title=title, etime=etime,
+            new_title=new_title, new_description=new_description, lesson_id=lesson_id,
         )
     except Error as e:
         await report_schedule_db_error(interaction, "修改課程", e)
@@ -287,10 +286,10 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
     change_summary = "\n".join(changes) if changes else "沒有進行任何修改"
 
     await interaction.followup.send(
-        f"✅ 課程 **{course['title']}** 已成功修改{copies_note(lessons)}。\n\n修改內容：\n{change_summary}",
+        f"✅ 課程 **{course['title']}** 已成功修改。\n\n修改內容：\n{change_summary}",
         ephemeral=True
     )
-    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 修改了課程 (ID: {', '.join(str(lesson['id']) for lesson in lessons)})：\n{change_summary}"
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 修改了課程 (ID: {course['id']})：\n{change_summary}"
     await bot_logging.send_log(log_msg, "SUCCESS")
 
 
@@ -298,11 +297,10 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
 @app_commands.describe(
     date="課程日期 (格式：YYYY-MM-DD)",
     time="課程時間 (格式：HH:MM)",
-    title="要取消的課程標題 (同一時段有多堂自己的課時填寫)",
-    etime="要取消的課程結束時間 (格式：HH:MM，標題也相同時填寫)"
+    lesson_id="要取消的課程編號 (同一時段有多堂課時，依回覆的清單填寫)"
 )
 async def cancel_class(interaction: discord.Interaction, date: str, time: str,
-                       title: str = None, etime: str = None):
+                       lesson_id: int = None):
     if interaction.guild is None:
         await interaction.response.send_message("❌ 請在伺服器中使用此指令。", ephemeral=True)
         return
@@ -315,8 +313,6 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str,
     try:
         datetime.strptime(date, "%Y-%m-%d")
         datetime.strptime(time, "%H:%M")
-        if etime:
-            datetime.strptime(etime, "%H:%M")
     except ValueError:
         await interaction.response.send_message("日期或時間格式錯誤！請使用 `YYYY-MM-DD` 和 `HH:MM` 格式。", ephemeral=True)
         return
@@ -324,7 +320,7 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str,
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         status, lessons = await asyncio.to_thread(
-            schedule_store.cancel_lesson, date, time, interaction.user.id, title=title, etime=etime
+            schedule_store.cancel_lesson, date, time, interaction.user.id, lesson_id=lesson_id
         )
     except Error as e:
         await report_schedule_db_error(interaction, "取消課程", e)
@@ -335,10 +331,10 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str,
     course = lessons[0]
 
     await interaction.followup.send(
-        f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消{copies_note(lessons)}。",
+        f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消。",
         ephemeral=True
     )
-    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 取消了課程：{date} {time} - {course['title']}{copies_note(lessons)}"
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 取消了課程 (ID: {course['id']})：{date} {time} - {course['title']}"
     await bot_logging.send_log(log_msg, "SUCCESS")
 
 bot.tree.add_command(schedule_group)

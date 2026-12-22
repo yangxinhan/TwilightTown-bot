@@ -14,7 +14,7 @@
 -- 首次執行前的檢查
 --   以下查詢應沒有結果；若已有同名欄位或索引，請先停止並確認用途，
 --   否則遷移會沿用它，回復時也會將它刪除：
---     SHOW COLUMNS FROM `schedule` LIKE 'teacher_id';
+--     SHOW COLUMNS FROM `schedule` WHERE Field = 'teacher_id';
 --     SHOW INDEX FROM `schedule` WHERE Key_name = 'idx_schedule_date_stime';
 
 ALTER TABLE `schedule`

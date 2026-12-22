@@ -4,7 +4,6 @@ import functools
 import random
 import time
 from contextlib import contextmanager
-from datetime import timedelta
 
 from mysql.connector import Error, errorcode
 
@@ -19,7 +18,7 @@ NOT_OWNER = 'not_owner'
 # The slot has lessons created before teacher_id existed; nobody can claim them
 # by display name, so an administrator has to backfill the owner.
 OWNER_MISSING = 'owner_missing'
-# Several of the caller's lessons match; they must say which one.
+# Several lessons in the slot may be the caller's; they must give an ID.
 AMBIGUOUS = 'ambiguous'
 
 DEADLOCK_ATTEMPTS = 3
@@ -41,26 +40,6 @@ def retry_deadlock(operation):
                     raise
             time.sleep(random.uniform(0.02, 0.1) * attempt)
     return wrapper
-
-
-def _seconds(value):
-    """Compare TIME columns (timedelta) with HH:MM input."""
-    if value is None:
-        return None  # Lessons older than the etime column.
-    if isinstance(value, timedelta):
-        return int(value.total_seconds())
-    hours, minutes, seconds = (*str(value).split(':'), 0)[:3]
-    return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
-
-
-def _is_chosen(lesson, title, etime, *, exact):
-    """Match the optional selectors; loosely, ignore outer spaces and seconds."""
-    if title and (lesson['title'] != title if exact else lesson['title'].strip() != title.strip()):
-        return False
-    if not etime:
-        return True
-    stored, chosen = _seconds(lesson['etime']), _seconds(etime)
-    return stored is not None and (stored == chosen if exact else stored // 60 == chosen // 60)
 
 
 class ScheduleStore(BaseStore):
@@ -102,11 +81,10 @@ class ScheduleStore(BaseStore):
             return OK
 
     @staticmethod
-    def _find_owned(cursor, date, stime, user_id, title, etime):
+    def _find_owned(cursor, date, stime, user_id, lesson_id):
         """Return (status, lessons), locking the slot until the transaction ends.
 
-        OK returns the caller's lesson, plus any copies equal in title and both
-        times; AMBIGUOUS returns the lessons to choose from.
+        OK returns exactly one lesson; AMBIGUOUS returns the lessons to choose from.
         """
         cursor.execute(
             """SELECT id, title, etime, description, teacher, teacher_id
@@ -114,64 +92,57 @@ class ScheduleStore(BaseStore):
             (date, stime),
         )
         lessons = cursor.fetchall()
+        if lesson_id is not None:
+            lessons = [lesson for lesson in lessons if lesson['id'] == lesson_id]
         if not lessons:
             return NOT_FOUND, []
-        has_legacy = any(lesson['teacher_id'] is None for lesson in lessons)
         if not any(lesson['teacher_id'] == user_id for lesson in lessons):
+            has_legacy = any(lesson['teacher_id'] is None for lesson in lessons)
             return (OWNER_MISSING if has_legacy else NOT_OWNER), []
         # A lesson without an owner ID may be the one the caller means.
-        candidates = [lesson for lesson in lessons if lesson['teacher_id'] in (user_id, None)]
-        matches = ([lesson for lesson in candidates if _is_chosen(lesson, title, etime, exact=True)]
-                   or [lesson for lesson in candidates if _is_chosen(lesson, title, etime, exact=False)])
-        if not matches:
-            return NOT_FOUND, []
-        if len({(lesson['title'], _seconds(lesson['etime'])) for lesson in matches}) > 1:
-            return AMBIGUOUS, matches
-        owned = [lesson for lesson in matches if lesson['teacher_id'] == user_id]
-        return (OK, owned) if owned else (OWNER_MISSING, [])
+        choices = [lesson for lesson in lessons if lesson['teacher_id'] in (user_id, None)]
+        return (OK if len(choices) == 1 else AMBIGUOUS), choices
 
     @retry_deadlock
-    def edit_lesson(self, date, stime, user_id, *, title=None, etime=None, new_date=None, new_stime=None,
+    def edit_lesson(self, date, stime, user_id, *, lesson_id=None, new_date=None, new_stime=None,
                     new_etime=None, new_title=None, new_description=None):
-        """Return (status, lessons before the edit), or the choices when ambiguous."""
+        """Return (status, [lesson before the edit]), or the choices when ambiguous."""
         with self._cursor(write=True) as cursor:
-            status, lessons = self._find_owned(cursor, date, stime, user_id, title, etime)
+            status, lessons = self._find_owned(cursor, date, stime, user_id, lesson_id)
             if status != OK:
                 return status, lessons
             lesson = lessons[0]
-            ids = [copy['id'] for copy in lessons]
             update_date = new_date or date
             update_stime = new_stime or stime
             update_etime = new_etime or lesson['etime']
             update_title = new_title or lesson['title']
-            placeholders = ', '.join(['%s'] * len(ids))
-            cursor.execute(
-                f"""SELECT id FROM schedule
-                    WHERE date = %s AND stime = %s AND etime <=> %s AND title = %s
-                      AND (teacher_id = %s OR (teacher_id IS NULL AND teacher = %s))
-                      AND id NOT IN ({placeholders})
-                    FOR UPDATE""",
-                (update_date, update_stime, update_etime, update_title,
-                 user_id, lesson['teacher'], *ids),
-            )
-            if cursor.fetchall():
-                return CONFLICT, []
-            for copy in lessons:
+            # A new description alone cannot conflict, even among existing duplicates.
+            if new_date or new_stime or new_etime or new_title:
                 cursor.execute(
-                    """UPDATE schedule
-                       SET date = %s, stime = %s, etime = %s, title = %s, description = %s
-                       WHERE id = %s""",
+                    """SELECT id FROM schedule
+                       WHERE date = %s AND stime = %s AND etime <=> %s AND title = %s
+                         AND (teacher_id = %s OR (teacher_id IS NULL AND teacher = %s))
+                         AND id <> %s
+                       FOR UPDATE""",
                     (update_date, update_stime, update_etime, update_title,
-                     new_description or copy['description'], copy['id']),
+                     user_id, lesson['teacher'], lesson['id']),
                 )
+                if cursor.fetchall():
+                    return CONFLICT, []
+            cursor.execute(
+                """UPDATE schedule
+                   SET date = %s, stime = %s, etime = %s, title = %s, description = %s
+                   WHERE id = %s""",
+                (update_date, update_stime, update_etime, update_title,
+                 new_description or lesson['description'], lesson['id']),
+            )
             return OK, lessons
 
     @retry_deadlock
-    def cancel_lesson(self, date, stime, user_id, *, title=None, etime=None):
-        """Return (status, cancelled lessons), or the choices when ambiguous."""
+    def cancel_lesson(self, date, stime, user_id, *, lesson_id=None):
+        """Return (status, [cancelled lesson]), or the choices when ambiguous."""
         with self._cursor(write=True) as cursor:
-            status, lessons = self._find_owned(cursor, date, stime, user_id, title, etime)
+            status, lessons = self._find_owned(cursor, date, stime, user_id, lesson_id)
             if status == OK:
-                for lesson in lessons:
-                    cursor.execute("DELETE FROM schedule WHERE id = %s", (lesson['id'],))
+                cursor.execute("DELETE FROM schedule WHERE id = %s", (lessons[0]['id'],))
             return status, lessons

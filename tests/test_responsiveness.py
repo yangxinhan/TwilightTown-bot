@@ -77,6 +77,19 @@ class OutageTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(waiting, 1)
         self.channel.send.assert_awaited_once()
 
+    async def test_disconnect_log_is_not_abandoned(self):
+        finished = []
+
+        async def slow_log(message, level='INFO'):
+            if level == 'WARNING':
+                await asyncio.sleep(0.15)
+                finished.append(message)
+
+        bot_logging.send_log.side_effect = slow_log
+        await asyncio.wait_for(events.on_disconnect(), 1)
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(len(finished), 1)
+
     async def test_late_notice_shows_when_the_connection_returned(self):
         async def slow_failure_log(message, level='INFO'):
             if '無法發送斷線訊息' in message:
@@ -186,6 +199,20 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.channel.send.await_count, int(delivered))
                 self.assertEqual('檢舉已送出' in dm.send.call_args.args[0], delivered)
                 self.assertEqual('未送出' in dm.send.call_args.args[0], not delivered)
+
+    async def test_report_refused_by_admin_channel_is_answered(self):
+        self.channel.send.side_effect = http_error()
+        delivered = await applications.dispatch_anonymous_report(self.interaction, 'typed-person', 'reason')
+        self.assertIs(delivered, False)
+        self.assertIn('未送出', self.interaction.followup.send.call_args.args[0])
+        self.assertEqual(bot_logging.send_log.call_args.args[1], 'ERROR')
+        self.assertNotIn('typed-person', self.logged())
+        self.assertNotIn('user-30', self.logged())
+
+    async def test_delivered_report_stays_delivered_when_reply_fails(self):
+        self.interaction.followup.send.side_effect = http_error()
+        self.assertIs(await applications.dispatch_anonymous_report(self.interaction, 'typed-person', 'reason'), True)
+        self.channel.send.assert_awaited_once()
 
     async def test_identity_and_permission_requests_show_real_submitter(self):
         for app_type in ('identity_change', 'permission_change'):

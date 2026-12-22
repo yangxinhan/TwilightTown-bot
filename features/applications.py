@@ -445,8 +445,18 @@ async def dispatch_official_application(
     embed.set_footer(text="📨 微光鎮｜站務申請與回報系統")
     embed.timestamp = datetime.now(timezone.utc)
 
-    await admin_channel.send(embed=embed)
-    await interaction.followup.send("✅ 您的申請已成功提交，感謝您的支持！", ephemeral=True)
+    try:
+        await admin_channel.send(embed=embed)
+    except discord.HTTPException as e:
+        await interaction.followup.send("❌ 申請未送出：無法傳送至管理員頻道，請稍後重試或直接聯絡管理員。", ephemeral=True)
+        # 申請可能是匿名的，不記錄送出者。
+        await bot_logging.send_log(f"❌ 站務申請無法送達管理員頻道（{app_type}）: {e}", "ERROR")
+        return
+    try:
+        await interaction.followup.send("✅ 您的申請已成功提交，感謝您的支持！", ephemeral=True)
+    except discord.HTTPException:
+        # 申請已送達，回覆失敗不代表未送出。
+        bot_logging.logger.warning("無法回覆站務申請結果", exc_info=True)
     log_msg = f"✅ 收到一則站務申請：{app_type}，提交方式：{'匿名' if is_anonymous else '非匿名'}，提交人：{discord_id_display}{submitter_note}"
     await bot_logging.send_log(log_msg, "SUCCESS")
 

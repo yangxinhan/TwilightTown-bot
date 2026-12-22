@@ -224,6 +224,23 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('<@30>', fields['實際送出者'])
                     self.assertEqual('不同' in fields['實際送出者'], mismatch)
 
+    async def test_application_refused_by_admin_channel_is_answered(self):
+        self.channel.send.side_effect = http_error()
+        await applications.dispatch_official_application(
+            self.interaction, dict(type='tech_issue', discord_id='匿名', is_anonymous=True, issue='i', content='c'))
+        self.interaction.followup.send.assert_awaited_once()
+        self.assertIn('未送出', self.interaction.followup.send.call_args.args[0])
+        self.assertEqual([call.args[1] for call in bot_logging.send_log.await_args_list], ['ERROR'])
+        for private in ('user-30', '30', 'typed-person'):
+            self.assertNotIn(private, bot_logging.send_log.call_args.args[0])
+
+    async def test_delivered_application_is_logged_when_reply_fails(self):
+        self.interaction.followup.send.side_effect = http_error()
+        await applications.dispatch_official_application(
+            self.interaction, dict(type='permission_change', discord_id='30', reason='reason'))
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(bot_logging.send_log.call_args.args[1], 'SUCCESS')
+
     async def test_optional_identity_forms_stay_anonymous(self):
         for app_type in ('tech_issue', 'volunteer_contact'):
             await applications.dispatch_official_application(

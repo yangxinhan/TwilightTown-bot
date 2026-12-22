@@ -313,6 +313,21 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('typed-person', self.logged())
                 self.assertNotIn('user-30', self.logged())
 
+    async def test_failed_result_dm_logs_only_the_error_type(self):
+        message = SimpleNamespace(attachments=[SimpleNamespace(filename='a.png', to_file=AsyncMock())])
+        forbidden = discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), 'typed-person')
+        for error, summary in ((ConnectionResetError('typed-person'), 'ConnectionResetError'), (forbidden, '403')):
+            with self.subTest(summary=summary), self.assertLogs(bot_logging.logger, 'WARNING') as logs:
+                dm = SimpleNamespace(send=AsyncMock(side_effect=[None, error]))
+                self.interaction.user.create_dm = AsyncMock(return_value=dm)
+                modal = applications.AttachmentUploadModal(dict(target_user='typed-person', reason='reason'))
+                with patch.object(app.bot, 'wait_for', AsyncMock(return_value=message)):
+                    await modal.on_submit(self.interaction)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(summary, logs.output[0])
+            self.assertNotIn('typed-person', logs.output[0])
+            self.assertNotIn('Traceback', logs.output[0])
+
     async def test_connection_loss_before_sending_is_answered(self):
         attachment = SimpleNamespace(filename='a.png', to_file=AsyncMock(side_effect=asyncio.TimeoutError()))
         self.assertIs(await applications.dispatch_anonymous_report(
@@ -325,8 +340,10 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
         for admin_id, channel, attachments in ((0, self.channel, []), (1, None, []), (1, self.channel, [attachment])):
             with self.subTest(admin_id=admin_id, channel=channel), patch.object(config, 'ADMIN_CHANNEL_ID', admin_id):
                 app.bot.get_channel.return_value = channel
+                self.interaction.followup.send.reset_mock()
                 self.assertIs(await applications.dispatch_anonymous_report(
                     self.interaction, 'typed-person', 'reason', attachments=attachments), False)
+                self.interaction.followup.send.assert_awaited_once()
                 self.assertIn('檢舉未送出', self.interaction.followup.send.call_args.args[0])
 
     async def test_application_refused_by_admin_channel_is_answered(self):

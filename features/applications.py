@@ -346,8 +346,8 @@ class AttachmentUploadModal(ui.Modal):
                 await dm_channel.send("⚠️ 無法確認您的檢舉是否送達，請先詢問管理員，不要重複送出。")
             else:
                 await dm_channel.send("❌ 您的檢舉未送出，請稍後重試或直接聯絡管理員。若伺服器中有回覆訊息，可查看原因。")
-        except (discord.HTTPException, *CONNECTION_ERRORS):
-            bot_logging.logger.warning("無法發送檢舉提交私訊確認", exc_info=True)
+        except (discord.HTTPException, *CONNECTION_ERRORS) as e:
+            bot_logging.logger.warning("無法發送檢舉提交私訊確認（%s）", _error_summary(e))
 
 
 

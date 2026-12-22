@@ -247,7 +247,8 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(main_thread, threads)
 
     async def test_setup_registers_stateless_persistent_views(self):
-        with patch.object(app.bot, 'add_view') as add_view:
+        with patch.object(app.bot, 'add_view') as add_view, \
+                patch.object(app.bot.tree, 'sync', AsyncMock(return_value=[])):
             await app.bot.setup_hook()
         self.assertEqual(add_view.call_count, 3)
         self.assertTrue(all(call.args[0].is_persistent() for call in add_view.call_args_list))
@@ -612,7 +613,9 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.connection = Mock()
         self.cursor = self.connection.cursor.return_value
         self.cursor.fetchone.return_value = None
+        self.cursor.fetchall.return_value = []
         for item in (patch.object(app, 'get_db_connection', return_value=self.connection),
+                     patch.object(app.schedule_store, 'connection_factory', return_value=self.connection),
                      patch.object(app, 'send_log', AsyncMock()), patch.object(app, 'logger', Mock()), patch('builtins.print')):
             item.start()
             self.addCleanup(item.stop)
@@ -639,23 +642,30 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                 await callback(interaction, *args)
                 self.assertIn('伺服器', interaction.response.send_message.call_args.args[0])
         app.get_db_connection.assert_not_called()
+        app.schedule_store.connection_factory.assert_not_called()
 
     async def test_schedule_early_returns_close_each_resource_once(self):
         for callback, args in self.writes():
             for found in (False, True):
                 with self.subTest(command=callback.__name__, found=found):
                     self.connection.reset_mock()
-                    self.cursor.fetchone.return_value = dict(id=1, title='Python', etime='11:00', description='lesson') if found else None
+                    # add reads duplicates; edit and cancel read the lessons in the slot.
+                    existing = dict(id=1, title='Python', etime='11:00', description='lesson',
+                                    teacher='user-30', teacher_id=30)
+                    self.cursor.fetchall.return_value = [existing] if found else []
                     await callback(self.interaction(), *args)
                     self.cursor.close.assert_called_once()
                     self.connection.close.assert_called_once()
 
     async def test_schedule_writes_commit_and_close_once(self):
-        course = dict(id=1, title='Python', etime='11:00', description='lesson')
+        course = dict(id=1, title='Python', etime='11:00', description='lesson',
+                      teacher='user-30', teacher_id=30)
         for callback, args in self.writes():
             with self.subTest(command=callback.__name__):
                 self.connection.reset_mock()
-                self.cursor.fetchone.side_effect = [None] if callback is app.add_class.callback else [course, None]
+                reads = {app.add_class.callback: [[]], app.edit_class.callback: [[course], []],
+                         app.cancel_class.callback: [[course]]}
+                self.cursor.fetchall.side_effect = reads[callback]
                 await callback(self.interaction(), *args)
                 self.connection.commit.assert_called_once()
                 self.cursor.close.assert_called_once()
@@ -675,7 +685,7 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.connection.close.side_effect = Error('connection disconnected')
                     interaction = self.interaction()
                     await callback(interaction, *args)
-                    response = interaction.followup.send if callback in (app.today_schedule.callback, app.view_schedule.callback) else interaction.response.send_message
+                    response = interaction.followup.send
                     self.assertNotIn('private DB details', response.call_args.args[0])
                     self.assertIn('稍後重試', response.call_args.args[0])
                     self.connection.close.assert_called_once()
@@ -812,7 +822,8 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(app.bot._connection, 'user', user), \
                 patch.object(app.bot, 'change_presence', AsyncMock()), \
                 patch.object(app.bot, 'get_channel', return_value=channel), \
-                patch.object(app.bot.tree, 'sync', AsyncMock(return_value=[])), \
+                patch.object(app, '_tag_message_ready', False), \
+                patch.object(app, '_startup_announced', False), \
                 patch.object(app.check_expired_tutoring_requests, 'is_running', return_value=True), \
                 patch.object(app.delete_archived_tutoring_channels, 'is_running', return_value=True), \
                 patch.object(app.send_daily_schedule, 'is_running', return_value=True):

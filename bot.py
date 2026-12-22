@@ -11,10 +11,14 @@ from typing import Optional, List
 from mysql.connector import Error, pooling
 import asyncio
 import logging
+import threading
+import time
 from logging.handlers import RotatingFileHandler
 from weakref import WeakValueDictionary
 
-from tutoring_store import TutoringStore
+import schedule_store as schedule_results
+from schedule_store import ScheduleStore
+from tutoring_store import DatabaseUnavailable, TutoringStore
 
 logger = logging.getLogger('TwilightTown-Bot')
 logger.addHandler(logging.NullHandler())
@@ -172,10 +176,15 @@ def load_configuration(*, required=False):
 load_configuration()
 
 db_pool = None
+DB_POOL_RETRY_SECONDS = 30
+_pool_lock = threading.Lock()
+_pool_requested = False
+_pool_failed_at = None
 
 
-def initialize_database():
-    global db_pool
+def _create_pool():
+    """Create the pool. The caller must hold _pool_lock."""
+    global db_pool, _pool_failed_at
     try:
         db_pool = pooling.MySQLConnectionPool(
             pool_name="twilight_pool",
@@ -183,10 +192,33 @@ def initialize_database():
             pool_reset_session=True,
             **DB_CONFIG
         )
+        _pool_failed_at = None
         logger.info("✅ 資料庫連接池建立成功")
     except Error as e:
         logger.error(f"❌ 資料庫連接池建立失敗: {e}")
         db_pool = None
+        _pool_failed_at = time.monotonic()
+
+
+def initialize_database():
+    global _pool_requested
+    with _pool_lock:
+        _pool_requested = True
+        _create_pool()
+
+
+def _retry_pool():
+    """Retry a failed startup pool, at most once per cooldown period."""
+    # Do not queue other worker threads behind an attempt that may time out.
+    if not _pool_requested or not _pool_lock.acquire(blocking=False):
+        return db_pool
+    try:
+        if db_pool is None and (_pool_failed_at is None
+                                or time.monotonic() - _pool_failed_at >= DB_POOL_RETRY_SECONDS):
+            _create_pool()
+        return db_pool
+    finally:
+        _pool_lock.release()
 
 # --- 日志發送函數 ---
 async def send_log(message: str, level: str = "INFO", embed: discord.Embed = None):
@@ -235,15 +267,13 @@ async def send_log(message: str, level: str = "INFO", embed: discord.Embed = Non
 # --- 資料庫連接函數 ---
 def get_db_connection():
     """從連接池獲取資料庫連接"""
-    if not db_pool:
+    pool = db_pool or _retry_pool()
+    if not pool:
         return None
     try:
-        connection = db_pool.get_connection()
-        return connection
+        return pool.get_connection()
     except Error as e:
-        error_msg = f"❌ 從連接池獲取資料庫連接失敗: {e}"
-        logger.error(error_msg)
-        print(error_msg)
+        logger.error(f"❌ 從連接池獲取資料庫連接失敗: {e}")
         return None
 
 # --- Tag 偏好檢查函數 ---
@@ -283,6 +313,12 @@ class TwilightBot(commands.Bot):
         self.add_view(TutoringRequestView())
         self.add_view(CloseTutoringChannelView())
         self.add_view(TagPreferenceView())
+        # The channel cache is still empty here, so log locally only.
+        try:
+            synced = await self.tree.sync()
+            logger.info("✅ 已同步 %d 個指令", len(synced))
+        except Exception:
+            logger.exception("❌ 指令同步失敗")
 
 
 intents = discord.Intents.default()
@@ -291,6 +327,7 @@ intents.members = True
 bot = TwilightBot(command_prefix="!", intents=intents)
 
 tutoring_store = TutoringStore(get_db_connection)
+schedule_store = ScheduleStore(get_db_connection)
 _tutoring_locks = WeakValueDictionary()
 
 
@@ -1034,7 +1071,6 @@ async def dispatch_official_application(
     await interaction.followup.send("✅ 您的申請已成功提交，感謝您的支持！", ephemeral=True)
     log_msg = f"✅ 收到一則站務申請：{app_type}，提交方式：{'匿名' if is_anonymous else '非匿名'}，提交人：{discord_id_display}"
     await send_log(log_msg, "SUCCESS")
-    print(log_msg)
 
 
 async def dispatch_anonymous_report(
@@ -1093,61 +1129,64 @@ async def dispatch_anonymous_report(
     await interaction.followup.send("您的檢舉已匿名送出，管理團隊將會進行處理，感謝您的回報。", ephemeral=True)
     log_msg = f"⚠️ 收到一則匿名檢舉，對象：{target_user_display}，附件數量：{len(files_to_forward)}"
     await send_log(log_msg, "WARNING")
-    print(log_msg)
+
+def build_tag_preference_embed():
+    embed = discord.Embed(
+        title="🎯 機器人 Tag 偏好設置",
+        description="請選擇您是否願意被本機器人 Tag。\n\n"
+                    "✅ **接受 Tag**：機器人可以在任何場合提及您。\n"
+                    "❌ **拒絕 Tag**：機器人不會提及您。\n\n"
+                    "**默認狀態**：若您未做選擇，將視為可以被 Tag。",
+        color=discord.Color.blue()
+    )
+    embed.set_footer(text="您的選擇將被記錄在系統中")
+    return embed
+
+
+_startup_announced = False
+_tag_message_ready = False
+_tag_message_lock = asyncio.Lock()
+
+
+async def ensure_tag_preference_message() -> bool:
+    """確認 Tag 偏好設置消息存在；回傳 False 代表下次 on_ready 再試。"""
+    try:
+        tag_channel = bot.get_channel(TAG_PREFERENCE_CHANNEL_ID)
+        if not tag_channel:
+            logger.warning("找不到 Tag 偏好頻道 (ID: %s)", TAG_PREFERENCE_CHANNEL_ID)
+            return False
+        # 檢查頻道中是否已有機器人發送的消息
+        async for message in tag_channel.history(limit=10):
+            if message.author == bot.user and message.embeds and "機器人 Tag 偏好設置" in (message.embeds[0].title or ""):
+                await send_log(f"ℹ️ Tag 偏好設置消息已存在於 {tag_channel.name}，跳過重複發送。", "INFO")
+                return True
+        # 沒有找到既有消息，發送新消息
+        await tag_channel.send(embed=build_tag_preference_embed(), view=TagPreferenceView())
+        await send_log(f"✅ Tag 偏好設置消息已發送到 {tag_channel.name}", "SUCCESS")
+        return True
+    except Exception as e:
+        logger.warning("檢查 Tag 偏好消息失敗", exc_info=True)
+        await send_log(f"⚠️ 檢查 Tag 偏好消息時出錯: {e}", "WARNING")
+        return False
+
 
 # --- Bot 事件監聽 ---
 @bot.event
 async def on_ready():
-    print(f'Logged in as {bot.user.name}')
+    """可能因重新連線而多次觸發；一次性工作以旗標控制。"""
+    global _startup_announced, _tag_message_ready
+    logger.info("Logged in as %s", bot.user.name)
     activity = discord.Activity(name="烤羊羊", type=discord.ActivityType.playing, start=datetime.now())
     await bot.change_presence(activity=activity)
-    await send_log(f"✅ Bot 已啟動並就緒。版本：{bot.user.name}", "SUCCESS")
-    print(f'Bot is ready to use.')
-    
+    if not _startup_announced:
+        _startup_announced = True
+        await send_log(f"✅ Bot 已啟動並就緒。版本：{bot.user.name}", "SUCCESS")
+
     # 在 Bot 首次啟動時發送 Tag 偏好設置消息
-    try:
-        tag_channel = bot.get_channel(TAG_PREFERENCE_CHANNEL_ID)
-        if tag_channel:
-            # 檢查頻道中是否已有機器人發送的消息
-            try:
-                async for message in tag_channel.history(limit=10):
-                    if message.author == bot.user and message.embeds and "機器人 Tag 偏好設置" in (message.embeds[0].title or ""):
-                        await send_log(f"ℹ️ Tag 偏好設置消息已存在於 {tag_channel.name}，跳過重複發送。", "INFO")
-                        print(f"✅ Tag 偏好設置消息已存在於 {tag_channel.name}，跳過重複發送。")
-                        break
-                else:
-                    # 沒有找到既有消息，發送新消息
-                    embed = discord.Embed(
-                        title="🎯 機器人 Tag 偏好設置",
-                        description="請選擇您是否願意被本機器人 Tag。\n\n"
-                                    "✅ **接受 Tag**：機器人可以在任何場合提及您。\n"
-                                    "❌ **拒絕 Tag**：機器人不會提及您。\n\n"
-                                    "**默認狀態**：若您未做選擇，將視為可以被 Tag。",
-                        color=discord.Color.blue()
-                    )
-                    embed.set_footer(text="您的選擇將被記錄在系統中")
-                    view = TagPreferenceView()
-                    await tag_channel.send(embed=embed, view=view)
-                    await send_log(f"✅ Tag 偏好設置消息已發送到 {tag_channel.name}", "SUCCESS")
-                    print(f"✅ Tag 偏好設置消息已發送到 {tag_channel.name}")
-            except Exception as e:
-                error_msg = f"⚠️ 檢查 Tag 偏好消息時出錯: {e}"
-                await send_log(error_msg, "WARNING")
-                print(error_msg)
-    except Exception as e:
-        error_msg = f"⚠️ 無法訪問 Tag 偏好頻道: {e}"
-        await send_log(error_msg, "WARNING")
-        print(error_msg)
-    
-    try:
-        synced = await bot.tree.sync()
-        await send_log(f"✅ 已同步 {len(synced)} 個指令", "SUCCESS")
-        print(f"Synced {len(synced)} command(s)")
-    except Exception as e:
-        error_msg = f"❌ 指令同步失敗: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
-    
+    async with _tag_message_lock:
+        if not _tag_message_ready:
+            _tag_message_ready = await ensure_tag_preference_message()
+
     # 啟動檢查過期申請的後台任務
     if not check_expired_tutoring_requests.is_running():
         check_expired_tutoring_requests.start()
@@ -1168,7 +1207,7 @@ async def on_ready():
 async def on_disconnect():
     """Bot 斷線時發送訊息到聊天室（避免誤報）"""
     await send_log("⚠️ Bot 已斷線", "WARNING")
-    print("⚠️ Bot 已斷線，30秒後檢查是否真的持續斷線...")
+    logger.info("30 秒後檢查是否真的持續斷線")
     bot.disconnection_notified = False
     
     # 等待 30 秒，檢查是否能重新連接
@@ -1177,7 +1216,6 @@ async def on_disconnect():
     # 如果30秒後仍未重新連接且未發送過通知
     if not bot.is_ready() and not bot.disconnection_notified:
         await send_log("❌ Bot仍未重新連接，發送斷線通知", "ERROR")
-        print("❌ Bot仍未重新連接，發送斷線通知")
         bot.disconnection_notified = True
         try:
             # 發送訊息到指定頻道
@@ -1192,14 +1230,11 @@ async def on_disconnect():
                 embed.set_footer(text="如果持續無法連接，請聯絡管理員檢查網路或伺服器")
                 await notification_channel.send(embed=embed)
                 await send_log(f"✅ 斷線通知已發送到 {notification_channel.name}", "SUCCESS")
-                print(f"✅ 斷線通知已發送到 {notification_channel.name}")
         except Exception as e:
             error_msg = f"❌ 無法發送斷線訊息: {e}"
             await send_log(error_msg, "ERROR")
-            print(error_msg)
     else:
         await send_log("✅ Bot 已成功重新連接，無需發送通知", "SUCCESS")
-        print("✅ Bot 已成功重新連接，無需發送通知")
 
 
 # 定期檢查過期輔導申請
@@ -1284,6 +1319,30 @@ async def before_delete_archived_tutoring_channels():
     await bot.wait_until_ready()
 
 
+def format_lesson_time(value):
+    """MariaDB TIME 欄位回傳 timedelta（例如 9:00:00），顯示時去掉秒。"""
+    text = str(value)
+    return text.rsplit(':', 1)[0] if text.count(':') >= 2 else text
+
+
+def build_lesson_embeds(lessons, *, title, color, empty_text):
+    """建立課表 Embed；超過 Discord 的欄位數或總字數上限時分成多個。"""
+    embed = discord.Embed(title=title, color=color)
+    embeds = [embed]
+    if not lessons:
+        embed.description = empty_text
+    for lesson in lessons:
+        name = (f"⏰ {format_lesson_time(lesson['stime'])}~{format_lesson_time(lesson['etime'])} "
+                f"{lesson['title']}")[:256]
+        value = embed_field_value(f"**知識分享者:** {lesson['teacher']}\n**內容:** {lesson['description']}")
+        # 上限為 25 欄與 6000 字；預留空間給頁尾。
+        if len(embed.fields) == 25 or len(embed) + len(name) + len(value) > 5900:
+            embed = discord.Embed(title=title, color=color)
+            embeds.append(embed)
+        embed.add_field(name=name, value=value, inline=False)
+    return embeds
+
+
 # 每日早上 10 點傳送今日課表
 @tasks.loop(time=dt_time(hour=10, minute=0, tzinfo=timezone(timedelta(hours=8))))
 async def send_daily_schedule():
@@ -1297,69 +1356,30 @@ async def send_daily_schedule():
         schedule_channel = bot.get_channel(DAILY_SCHEDULE_CHANNEL_ID)
         if not schedule_channel:
             await send_log(f"⚠️ 找不到課表頻道 (ID: {DAILY_SCHEDULE_CHANNEL_ID})", "WARNING")
-            print(f"⚠️ 找不到課表頻道 (ID: {DAILY_SCHEDULE_CHANNEL_ID})")
             return
         
         # 查詢今日課表
         today_str = now.strftime("%Y-%m-%d")
-        connection = get_db_connection()
-        if not connection:
+        try:
+            lessons = await asyncio.to_thread(schedule_store.list_lessons, today_str)
+        except DatabaseUnavailable:
             await send_log("⚠️ 無法連接資料庫進行課表查詢", "WARNING")
-            print("⚠️ 無法連接資料庫進行課表查詢")
+            return
+        except Error as e:
+            logger.exception("查詢今日課表失敗")
+            await send_log(f"❌ 查詢課表失敗: {e}", "ERROR")
             return
 
-        cursor = None
-        try:
-            cursor = connection.cursor(dictionary=True)
-            cursor.execute("""
-                SELECT stime, etime, title, description, teacher 
-                FROM schedule 
-                WHERE date = %s 
-                ORDER BY stime
-            """, (today_str,))
-            
-            rows = cursor.fetchall()
-            
-            embed = discord.Embed(
-                title=f"📅 今日課表 ({today_str})",
-                color=discord.Color.green()
-            )
-
-            if rows:
-                for course in rows:
-                    # 處理時間格式
-                    stime = str(course['stime'])
-                    if stime.count(':') >= 2:
-                        stime = stime.rsplit(':', 1)[0]
-                    
-                    etime = str(course['etime'])
-                    if etime.count(':') >= 2:
-                        etime = etime.rsplit(':', 1)[0]
-                    
-                    embed.add_field(
-                        name=f"⏰ {stime}~{etime} {course['title']}",
-                        value=f"**知識分享者:** {course['teacher']}\n**內容:** {course['description']}",
-                        inline=False
-                    )
-            else:
-                embed.description = "今天沒有安排任何課程喔！"
-            
+        for embed in build_lesson_embeds(
+                lessons, title=f"📅 今日課表 ({today_str})", color=discord.Color.green(),
+                empty_text="今天沒有安排任何課程喔！"):
             embed.set_footer(text=f"生成時間：{now.strftime('%H:%M')}")
             await schedule_channel.send(embed=embed)
-            await send_log(f"✅ 已於 {now.strftime('%Y-%m-%d %H:%M')} 傳送今日課表到頻道", "SUCCESS")
-            print(f"✅ 已於 {now.strftime('%Y-%m-%d %H:%M')} 傳送今日課表到頻道")
-            
-        except Error as e:
-            error_msg = f"❌ 查詢課表失敗: {e}"
-            await send_log(error_msg, "ERROR")
-            print(error_msg)
-        finally:
-            close_db_resources(cursor, connection)
-            
+        await send_log(f"✅ 已於 {now.strftime('%Y-%m-%d %H:%M')} 傳送今日課表到頻道", "SUCCESS")
+
     except Exception as e:
-        error_msg = f"❌ 傳送每日課表時出錯: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
+        logger.exception("傳送每日課表失敗")
+        await send_log(f"❌ 傳送每日課表時出錯: {e}", "ERROR")
 
 
 @send_daily_schedule.before_loop
@@ -1369,6 +1389,26 @@ async def before_send_daily_schedule():
 
 
 # --- 斜線指令定義 ---
+
+async def report_schedule_db_error(interaction, action, error, *, connect_action=None):
+    """記錄課表資料庫錯誤，只回覆使用者一般性訊息（呼叫前必須已 defer）。"""
+    if isinstance(error, DatabaseUnavailable):
+        await interaction.followup.send("❌ 無法連接資料庫，請稍後重試。", ephemeral=True)
+        await send_log(f"❌ 無法連接資料庫以{connect_action or action} (使用者: {interaction.user.name})", "ERROR")
+        return
+    logger.error("%s失敗", action, exc_info=error)
+    await interaction.followup.send(f"❌ {action}失敗，請稍後重試。", ephemeral=True)
+    await send_log(f"❌ {action}失敗: {error}", "ERROR")
+
+
+def schedule_refusal(status, verb, date, stime):
+    """修改／取消被拒絕時的回覆。"""
+    if status == schedule_results.NOT_OWNER:
+        return f"❌ 您只能{verb}自己的課程。"
+    if status == schedule_results.OWNER_MISSING:
+        return f"❌ 此時段有尚未登記擁有者 ID 的舊課程，請聯絡管理員回填後再{verb}。"
+    return f"❌ 在 {date} {stime} 沒有找到課程。"
+
 
 # 課表指令群組
 schedule_group = app_commands.Group(name="schedule", description="課表相關功能")
@@ -1400,50 +1440,22 @@ async def add_class(interaction: discord.Interaction, date: str, stime: str, eti
         await interaction.response.send_message("日期或時間格式錯誤！請使用 `YYYY-MM-DD` 和 `HH:MM` 格式。", ephemeral=True)
         return
 
-    # 直接插入到 MariaDB
-    connection = get_db_connection()
-    if not connection:
-        await interaction.response.send_message("❌ 無法連接資料庫，請稍後重試。", ephemeral=True)
-        await send_log(f"❌ 無法連接資料庫以新增課程 (使用者: {interaction.user.name})", "ERROR")
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        status = await asyncio.to_thread(
+            schedule_store.add_lesson, date, stime, etime, title, description,
+            interaction.user.id, interaction.user.display_name,
+        )
+    except Error as e:
+        await report_schedule_db_error(interaction, "新增課程", e)
+        return
+    if status == schedule_results.DUPLICATE:
+        await interaction.followup.send("❌ 此課程已存在，請勿重複新增。", ephemeral=True)
         return
 
-    cursor = None
-    try:
-        cursor = connection.cursor()
-        
-        # 檢查是否已存在相同的課程
-        check_query = """
-            SELECT id FROM schedule 
-            WHERE date = %s AND stime = %s AND etime = %s AND title = %s AND teacher = %s
-        """
-        cursor.execute(check_query, (date, stime, etime, title, interaction.user.display_name))
-        
-        if cursor.fetchone():
-            await interaction.response.send_message("❌ 此課程已存在，請勿重複新增。", ephemeral=True)
-            return
-        
-        # 插入新課程
-        insert_query = """
-            INSERT INTO schedule (date, stime, etime, title, description, teacher)
-            VALUES (%s, %s, %s, %s, %s, %s)
-        """
-        cursor.execute(insert_query, (date, stime, etime, title, description, interaction.user.display_name))
-        connection.commit()
-        
-        await interaction.response.send_message(f"✅ 課程 **{title}** 已成功新增至 **{date}** {stime}-{etime} 的課表。", ephemeral=True)
-        log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 新增了課程：{date} {stime}-{etime} - {title}"
-        await send_log(log_msg, "SUCCESS")
-        print(log_msg)
-        
-        
-    except Error as e:
-        error_msg = f"❌ 新增課程失敗: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
-        await interaction.response.send_message("❌ 新增課程失敗，請稍後重試。", ephemeral=True)
-        safe_db_call(connection.rollback)
-    finally:
-        close_db_resources(cursor, connection)
+    await interaction.followup.send(f"✅ 課程 **{title}** 已成功新增至 **{date}** {stime}-{etime} 的課表。", ephemeral=True)
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 新增了課程：{date} {stime}-{etime} - {title}"
+    await send_log(log_msg, "SUCCESS")
 
 @schedule_group.command(name="today", description="查詢今日課表")
 async def today_schedule(interaction: discord.Interaction):
@@ -1452,58 +1464,17 @@ async def today_schedule(interaction: discord.Interaction):
     tz = timezone(timedelta(hours=8))
     today_str = datetime.now(tz).strftime("%Y-%m-%d")
     
-    connection = get_db_connection()
-    if not connection:
-        await interaction.followup.send("❌ 無法連接資料庫，請稍後重試。", ephemeral=True)
-        await send_log(f"❌ 無法連接資料庫以查詢今日課表 (使用者: {interaction.user.name})", "ERROR")
+    try:
+        lessons = await asyncio.to_thread(schedule_store.list_lessons, today_str)
+    except Error as e:
+        await report_schedule_db_error(interaction, "查詢課表", e, connect_action="查詢今日課表")
         return
 
-    cursor = None
-    try:
-        cursor = connection.cursor(dictionary=True)
-        cursor.execute("""
-            SELECT stime, etime, title, description, teacher 
-            FROM schedule 
-            WHERE date = %s 
-            ORDER BY stime
-        """, (today_str,))
-        
-        rows = cursor.fetchall()
-        
-        embed = discord.Embed(
-            title=f"📅 今日課表 ({today_str})",
-            color=discord.Color.green()
-        )
-
-        if rows:
-            for course in rows:
-                # 處理時間格式
-                stime = str(course['stime'])
-                if stime.count(':') >= 2:
-                    stime = stime.rsplit(':', 1)[0]
-                
-                etime = str(course['etime'])
-                if etime.count(':') >= 2:
-                    etime = etime.rsplit(':', 1)[0]
-                
-                embed.add_field(
-                    name=f"⏰ {stime}~{etime} {course['title']}",
-                    value=f"**知識分享者:** {course['teacher']}\n**內容:** {course['description']}",
-                    inline=False
-                )
-        else:
-            embed.description = "今天沒有安排任何課程喔！"
-            
+    for embed in build_lesson_embeds(
+            lessons, title=f"📅 今日課表 ({today_str})", color=discord.Color.green(),
+            empty_text="今天沒有安排任何課程喔！"):
         await interaction.followup.send(embed=embed)
-        await send_log(f"✅ {interaction.user.name} (ID: {interaction.user.id}) 查詢了今日課表", "SUCCESS")
-        
-    except Error as e:
-        error_msg = f"❌ 查詢課表失敗: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
-        await interaction.followup.send("❌ 查詢課表失敗，請稍後重試。", ephemeral=True)
-    finally:
-        close_db_resources(cursor, connection)
+    await send_log(f"✅ {interaction.user.name} (ID: {interaction.user.id}) 查詢了今日課表", "SUCCESS")
 
 @schedule_group.command(name="view", description="查詢指定日期的課表")
 @app_commands.describe(date="要查詢的日期 (格式：YYYY-MM-DD)")
@@ -1515,57 +1486,17 @@ async def view_schedule(interaction: discord.Interaction, date: str):
         await interaction.followup.send("日期格式錯誤！請使用 `YYYY-MM-DD` 格式。", ephemeral=True)
         return
 
-    connection = get_db_connection()
-    if not connection:
-        await interaction.followup.send("❌ 無法連接資料庫，請稍後重試。", ephemeral=True)
-        await send_log(f"❌ 無法連接資料庫以查詢課表 (使用者: {interaction.user.name})", "ERROR")
+    try:
+        lessons = await asyncio.to_thread(schedule_store.list_lessons, date)
+    except Error as e:
+        await report_schedule_db_error(interaction, "查詢課表", e)
         return
 
-    cursor = None
-    try:
-        cursor = connection.cursor(dictionary=True)
-        cursor.execute("""
-            SELECT stime, etime, title, description, teacher 
-            FROM schedule 
-            WHERE date = %s 
-            ORDER BY stime
-        """, (date,))
-        
-        rows = cursor.fetchall()
-        
-        embed = discord.Embed(
-            title=f"📅 {date} 課表",
-            color=discord.Color.blue()
-        )
-
-        if rows:
-            for course in rows:
-                stime = str(course['stime'])
-                if stime.count(':') >= 2:
-                    stime = stime.rsplit(':', 1)[0]
-                
-                etime = str(course['etime'])
-                if etime.count(':') >= 2:
-                    etime = etime.rsplit(':', 1)[0]
-                
-                embed.add_field(
-                    name=f"⏰ {stime}~{etime} {course['title']}",
-                    value=f"**知識分享者:** {course['teacher']}\n**內容:** {course['description']}",
-                    inline=False
-                )
-        else:
-            embed.description = f"在 {date} 沒有安排任何課程。"
-            
+    for embed in build_lesson_embeds(
+            lessons, title=f"📅 {date} 課表", color=discord.Color.blue(),
+            empty_text=f"在 {date} 沒有安排任何課程。"):
         await interaction.followup.send(embed=embed)
-        await send_log(f"✅ {interaction.user.name} (ID: {interaction.user.id}) 查詢了 {date} 的課表", "SUCCESS")
-        
-    except Error as e:
-        error_msg = f"❌ 查詢課表失敗: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
-        await interaction.followup.send("❌ 查詢課表失敗，請稍後重試。", ephemeral=True)
-    finally:
-        close_db_resources(cursor, connection)
+    await send_log(f"✅ {interaction.user.name} (ID: {interaction.user.id}) 查詢了 {date} 的課表", "SUCCESS")
 
 @schedule_group.command(name="edit", description="修改一堂課的資訊")
 @app_commands.describe(
@@ -1605,100 +1536,44 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         await interaction.response.send_message("日期或時間格式錯誤！請使用 `YYYY-MM-DD` 和 `HH:MM` 格式。", ephemeral=True)
         return
 
-    connection = get_db_connection()
-    if not connection:
-        await interaction.response.send_message("❌ 無法連接資料庫，請稍後重試。", ephemeral=True)
-        await send_log(f"❌ 無法連接資料庫以修改課程 (使用者: {interaction.user.name})", "ERROR")
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        status, course = await asyncio.to_thread(
+            schedule_store.edit_lesson, date, stime, interaction.user.id,
+            new_date=new_date, new_stime=new_stime, new_etime=new_etime,
+            new_title=new_title, new_description=new_description,
+        )
+    except Error as e:
+        await report_schedule_db_error(interaction, "修改課程", e)
+        return
+    if status == schedule_results.CONFLICT:
+        await interaction.followup.send("❌ 修改後的課程與其他課程衝突，請檢查時間。", ephemeral=True)
+        return
+    if status != schedule_results.OK:
+        await interaction.followup.send(schedule_refusal(status, "修改", date, stime), ephemeral=True)
         return
 
-    cursor = None
-    try:
-        cursor = connection.cursor(dictionary=True)
-        
-        # 查詢原始課程
-        select_query = """
-            SELECT id, title, etime, description FROM schedule 
-            WHERE date = %s AND stime = %s AND teacher = %s
-        """
-        cursor.execute(select_query, (date, stime, interaction.user.display_name))
-        course = cursor.fetchone()
-        
-        if not course:
-            # 沒找到或不是本人的課程
-            cursor.execute("""
-                SELECT title FROM schedule 
-                WHERE date = %s AND stime = %s
-            """, (date, stime))
-            
-            if cursor.fetchone():
-                await interaction.response.send_message("❌ 您只能修改自己的課程。", ephemeral=True)
-            else:
-                await interaction.response.send_message(f"❌ 在 {date} {stime} 沒有找到課程。", ephemeral=True)
-            
-            return
-        
-        # 準備更新的值（使用原始值或新值）
-        update_date = new_date if new_date else date
-        update_stime = new_stime if new_stime else stime
-        update_etime = new_etime if new_etime else course['etime']
-        update_title = new_title if new_title else course['title']
-        update_description = new_description if new_description else course['description']
-        
-        # 檢查是否有課程與新的時間衝突（除了當前課程）
-        conflict_query = """
-            SELECT id FROM schedule 
-            WHERE date = %s AND stime = %s AND etime = %s AND title = %s 
-            AND teacher = %s AND id != %s
-        """
-        cursor.execute(conflict_query, (update_date, update_stime, update_etime, update_title, 
-                                        interaction.user.display_name, course['id']))
-        
-        if cursor.fetchone():
-            await interaction.response.send_message("❌ 修改後的課程與其他課程衝突，請檢查時間。", ephemeral=True)
-            return
-        
-        # 更新課程
-        update_query = """
-            UPDATE schedule 
-            SET date = %s, stime = %s, etime = %s, title = %s, description = %s 
-            WHERE id = %s
-        """
-        cursor.execute(update_query, (update_date, update_stime, update_etime, update_title, 
-                                      update_description, course['id']))
-        connection.commit()
-        
-        # 構建修改摘要
-        changes = []
-        if new_date and new_date != date:
-            changes.append(f"日期：{date} → {new_date}")
-        if new_stime and new_stime != stime:
-            changes.append(f"開始時間：{stime} → {new_stime}")
-        if new_etime:
-            changes.append(f"結束時間：{course['etime']} → {new_etime}")
-        if new_title:
-            changes.append(f"標題：{course['title']} → {new_title}")
-        if new_description:
-            changes.append(f"描述已更新")
-        
-        change_summary = "\n".join(changes) if changes else "沒有進行任何修改"
-        
-        await interaction.response.send_message(
-            f"✅ 課程 **{course['title']}** 已成功修改。\n\n修改內容：\n{change_summary}",
-            ephemeral=True
-        )
-        log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 修改了課程 (ID: {course['id']})：\n{change_summary}"
-        await send_log(log_msg, "SUCCESS")
-        print(log_msg)
-        
-        
-    except Error as e:
-        error_msg = f"❌ 修改課程失敗: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
-        await interaction.response.send_message("❌ 修改課程失敗，請稍後重試。", ephemeral=True)
-        safe_db_call(connection.rollback)
-    finally:
-        close_db_resources(cursor, connection)
+    # 構建修改摘要
+    changes = []
+    if new_date and new_date != date:
+        changes.append(f"日期：{date} → {new_date}")
+    if new_stime and new_stime != stime:
+        changes.append(f"開始時間：{stime} → {new_stime}")
+    if new_etime:
+        changes.append(f"結束時間：{course['etime']} → {new_etime}")
+    if new_title:
+        changes.append(f"標題：{course['title']} → {new_title}")
+    if new_description:
+        changes.append(f"描述已更新")
+
+    change_summary = "\n".join(changes) if changes else "沒有進行任何修改"
+
+    await interaction.followup.send(
+        f"✅ 課程 **{course['title']}** 已成功修改。\n\n修改內容：\n{change_summary}",
+        ephemeral=True
+    )
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 修改了課程 (ID: {course['id']})：\n{change_summary}"
+    await send_log(log_msg, "SUCCESS")
 
 
 @schedule_group.command(name="cancel", description="取消一堂課")
@@ -1723,64 +1598,24 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str):
         await interaction.response.send_message("日期或時間格式錯誤！請使用 `YYYY-MM-DD` 和 `HH:MM` 格式。", ephemeral=True)
         return
 
-    # 從 MariaDB 直接刪除課程
-    connection = get_db_connection()
-    if not connection:
-        await interaction.response.send_message("❌ 無法連接資料庫，請稍後重試。", ephemeral=True)
-        await send_log(f"❌ 無法連接資料庫以取消課程 (使用者: {interaction.user.name})", "ERROR")
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        status, course = await asyncio.to_thread(
+            schedule_store.cancel_lesson, date, time, interaction.user.id
+        )
+    except Error as e:
+        await report_schedule_db_error(interaction, "取消課程", e)
+        return
+    if status != schedule_results.OK:
+        await interaction.followup.send(schedule_refusal(status, "取消", date, time), ephemeral=True)
         return
 
-    cursor = None
-    try:
-        cursor = connection.cursor(dictionary=True)
-        
-        # 先查詢課程是否存在，並確認是本人的課程
-        select_query = """
-            SELECT id, title FROM schedule 
-            WHERE date = %s AND stime = %s AND teacher = %s
-        """
-        cursor.execute(select_query, (date, time, interaction.user.display_name))
-        course = cursor.fetchone()
-        
-        if not course:
-            # 沒找到或不是本人的課程
-            cursor.execute("""
-                SELECT title FROM schedule 
-                WHERE date = %s AND stime = %s
-            """, (date, time))
-            
-            if cursor.fetchone():
-                await interaction.response.send_message("❌ 您只能取消自己的課程。", ephemeral=True)
-            else:
-                await interaction.response.send_message(f"❌ 在 {date} {time} 沒有找到課程。", ephemeral=True)
-            
-            return
-        
-        # 刪除課程
-        delete_query = """
-            DELETE FROM schedule 
-            WHERE date = %s AND stime = %s AND teacher = %s
-        """
-        cursor.execute(delete_query, (date, time, interaction.user.display_name))
-        connection.commit()
-        
-        await interaction.response.send_message(
-            f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消。",
-            ephemeral=True
-        )
-        log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 取消了課程：{date} {time} - {course['title']}"
-        await send_log(log_msg, "SUCCESS")
-        print(log_msg)
-        
-        
-    except Error as e:
-        error_msg = f"❌ 取消課程失敗: {e}"
-        await send_log(error_msg, "ERROR")
-        print(error_msg)
-        await interaction.response.send_message("❌ 取消課程失敗，請稍後重試。", ephemeral=True)
-        safe_db_call(connection.rollback)
-    finally:
-        close_db_resources(cursor, connection)
+    await interaction.followup.send(
+        f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消。",
+        ephemeral=True
+    )
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 取消了課程：{date} {time} - {course['title']}"
+    await send_log(log_msg, "SUCCESS")
 
 bot.tree.add_command(schedule_group)
 
@@ -1908,20 +1743,8 @@ async def setup_tag_preference(interaction: discord.Interaction):
             await send_log(f"❌ 找不到 Tag 偏好頻道 (ID: {TAG_PREFERENCE_CHANNEL_ID})", "ERROR")
             return
         
-        # 建立 Embed 消息
-        embed = discord.Embed(
-            title="🎯 機器人 Tag 偏好設置",
-            description="請選擇您是否願意被本機器人 Tag。\n\n"
-                        "✅ **接受 Tag**：機器人可以在任何場合提及您。\n"
-                        "❌ **拒絕 Tag**：機器人不會提及您。\n\n"
-                        "**默認狀態**：若您未做選擇，將視為可以被 Tag。",
-            color=discord.Color.blue()
-        )
-        embed.set_footer(text="您的選擇將被記錄在系統中")
-        
         # 發送消息和按鈕
-        view = TagPreferenceView()
-        await target_channel.send(embed=embed, view=view)
+        await target_channel.send(embed=build_tag_preference_embed(), view=TagPreferenceView())
         
         await interaction.response.send_message(
             f"✅ Tag 偏好設置消息已成功放置在 {target_channel.mention}。",
@@ -1929,12 +1752,10 @@ async def setup_tag_preference(interaction: discord.Interaction):
         )
         log_msg = f"✅ 管理員 {interaction.user.name} (ID: {interaction.user.id}) 在頻道 {target_channel.name} 放置了 Tag 偏好設置消息。"
         await send_log(log_msg, "SUCCESS")
-        print(log_msg)
         
     except Exception as e:
         error_msg = f"❌ 放置 Tag 偏好設置消息失敗: {e}"
         await send_log(error_msg, "ERROR")
-        print(error_msg)
         await interaction.response.send_message(
             "❌ 操作失敗，請稍後重試或聯絡管理員。",
             ephemeral=True

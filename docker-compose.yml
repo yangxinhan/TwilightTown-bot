@@ -8,4 +8,3 @@ services:
       - .env
     volumes:
       - ./logs:/app/logs
-      - ./schedule.json:/app/schedule.json

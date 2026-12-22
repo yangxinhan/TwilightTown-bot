@@ -5,7 +5,13 @@ from contextlib import contextmanager
 from mysql.connector import Error
 
 
-class TutoringStore:
+class DatabaseUnavailable(Error):
+    """No connection could be obtained, so nothing was attempted."""
+
+
+class BaseStore:
+    """Connection and transaction handling shared by the stores."""
+
     def __init__(self, connection_factory):
         self.connection_factory = connection_factory
 
@@ -13,7 +19,7 @@ class TutoringStore:
     def _cursor(self, *, write=False):
         connection = self.connection_factory()
         if connection is None:
-            raise Error("無法連接資料庫，請稍後重試。")
+            raise DatabaseUnavailable("無法連接資料庫，請稍後重試。")
         cursor = None
         try:
             cursor = connection.cursor(dictionary=True, buffered=True)
@@ -39,6 +45,8 @@ class TutoringStore:
                 except Error:
                     pass
 
+
+class TutoringStore(BaseStore):
     def create_request(self, applicant, topic, preferred_tutor, schedule):
         with self._cursor(write=True) as cursor:
             cursor.execute(

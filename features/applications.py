@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import List, Optional
 
+import aiohttp
 import discord
 from discord import ui
 
@@ -367,11 +368,14 @@ def _error_codes(error: discord.HTTPException) -> str:
 
 
 async def _reply_result(interaction: discord.Interaction, content: str) -> None:
-    """回覆處理結果。回覆失敗（例如互動過期）不影響已確定的結果與後續處理。"""
+    """回覆處理結果。回覆失敗（例如互動過期或斷線）不影響已確定的結果與後續處理。"""
     try:
         await interaction.followup.send(content, ephemeral=True)
     except discord.HTTPException as e:
         bot_logging.logger.warning("無法回覆申請或檢舉結果（%s）", _error_codes(e))
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        # discord.py 不會包裝連線中斷與逾時的例外。
+        bot_logging.logger.warning("無法回覆申請或檢舉結果（%s）", type(e).__name__)
 
 
 async def dispatch_official_application(
@@ -480,12 +484,12 @@ async def dispatch_anonymous_report(
     """將匿名檢舉送至管理員頻道，並處理附件下載。回傳是否已送達。"""
     admin_channel_id = config.ADMIN_CHANNEL_ID
     if not admin_channel_id:
-        await _reply_result(interaction, "錯誤：未設定管理員頻道ID，請聯絡管理員。")
+        await _reply_result(interaction, "❌ 檢舉未送出：未設定管理員頻道ID，請聯絡管理員。")
         return False
 
     admin_channel = bot.get_channel(int(admin_channel_id))
     if not admin_channel:
-        await _reply_result(interaction, "錯誤：找不到管理員頻道，請聯絡管理員。")
+        await _reply_result(interaction, "❌ 檢舉未送出：找不到管理員頻道，請聯絡管理員。")
         return False
 
     # 嘗試將檢舉對象轉換為用戶名稱
@@ -514,7 +518,7 @@ async def dispatch_anonymous_report(
         except (discord.HTTPException, discord.Forbidden) as fetch_error:
             await _reply_result(
                 interaction,
-                f"無法取得附件 `{attachment.filename}`，請稍後重試或改以其他方式提供。\n錯誤：{fetch_error}"
+                f"❌ 檢舉未送出：無法取得附件 `{attachment.filename}`，請稍後重試或改以其他方式提供。\n錯誤：{fetch_error}"
             )
             return False
 

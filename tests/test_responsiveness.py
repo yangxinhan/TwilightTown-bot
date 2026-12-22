@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import discord
 
 from test_tutoring import app, http_error, member
@@ -266,6 +267,34 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
         await applications.dispatch_official_application(
             self.interaction, dict(type='tech_issue', discord_id='匿名', is_anonymous=True, issue='i', content='c'))
         self.assertEqual(bot_logging.send_log.call_args.args[1], 'ERROR')
+
+    async def test_connection_loss_while_replying_keeps_the_result(self):
+        application = dict(type='tech_issue', discord_id='匿名', is_anonymous=True, issue='i', content='c')
+        message = SimpleNamespace(attachments=[SimpleNamespace(filename='a.png', to_file=AsyncMock())])
+        for error in (asyncio.TimeoutError(), ConnectionResetError(), aiohttp.ServerDisconnectedError()):
+            for refused in (True, False):
+                with self.subTest(error=type(error).__name__, refused=refused):
+                    self.interaction.followup.send.side_effect = error
+                    self.channel.send.side_effect = http_error() if refused else None
+                    bot_logging.send_log.reset_mock()
+                    dm = SimpleNamespace(send=AsyncMock())
+                    self.interaction.user.create_dm = AsyncMock(return_value=dm)
+                    modal = applications.AttachmentUploadModal(dict(target_user='typed-person', reason='reason'))
+                    with patch.object(app.bot, 'wait_for', AsyncMock(return_value=message)):
+                        await modal.on_submit(self.interaction)
+                    self.assertIn('未送出' if refused else '已送出', dm.send.call_args.args[0])
+                    await applications.dispatch_official_application(self.interaction, application)
+                    self.assertEqual([call.args[1] for call in bot_logging.send_log.await_args_list],
+                                     ['ERROR', 'ERROR'] if refused else ['WARNING', 'SUCCESS'])
+
+    async def test_every_undelivered_report_reply_says_so(self):
+        attachment = SimpleNamespace(filename='a.png', to_file=AsyncMock(side_effect=http_error()))
+        for admin_id, channel, attachments in ((0, self.channel, []), (1, None, []), (1, self.channel, [attachment])):
+            with self.subTest(admin_id=admin_id, channel=channel), patch.object(config, 'ADMIN_CHANNEL_ID', admin_id):
+                app.bot.get_channel.return_value = channel
+                self.assertIs(await applications.dispatch_anonymous_report(
+                    self.interaction, 'typed-person', 'reason', attachments=attachments), False)
+                self.assertIn('檢舉未送出', self.interaction.followup.send.call_args.args[0])
 
     async def test_application_refused_by_admin_channel_is_answered(self):
         self.channel.send.side_effect = http_error()

@@ -475,6 +475,25 @@ class MariadbCheckTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 self.read(text)
 
+    def test_only_a_repeated_lesson_skips_the_duplicate_check(self):
+        for failing, expected in ((1, Error), (2, unittest.SkipTest)):
+            inserts = []
+
+            def query(statement, params=()):
+                inserts.append(statement)
+                if len(inserts) == failing:
+                    raise Error('duplicate', errno=1062)
+
+            check = mariadb_check.StoreChecks('test_choosing_between_identical_lessons')
+            with self.subTest(failing=failing), patch.object(mariadb_check, 'query', query):
+                # Not assertRaises: an unexpected SkipTest would skip this test too.
+                try:
+                    check.test_choosing_between_identical_lessons()
+                except (Error, unittest.SkipTest) as error:
+                    self.assertIs(type(error), expected)
+                else:
+                    self.fail('no error')
+
     def run_main(self, *, cleanup_error=None, passed=True):
         def query(statement, params=()):
             if statement.startswith('SELECT VERSION'):

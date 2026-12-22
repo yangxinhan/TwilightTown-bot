@@ -14,7 +14,7 @@ r"""在真實 MariaDB 上驗證課表遷移、鎖定與回復 SQL。
 選用參數：--schema-file 檔案，內容為正式環境 SHOW CREATE TABLE `schedule` 的 CREATE TABLE 敘述，
 用來以實際結構測試；省略時使用由程式碼推斷的結構。
 
-離開碼：0 全部通過、1 有測試失敗或暫存資料庫未刪除、2 無法開始測試。
+離開碼：0 沒有失敗（可能有略過的項目，會列出原因）、1 有測試失敗或暫存資料庫未刪除、2 無法開始測試。
 檔名不是 test_ 開頭，離線測試不會執行本檔。
 """
 
@@ -277,9 +277,11 @@ class StoreChecks(CheckCase):
         # 新增指令會擋下完全相同的課程，舊資料仍可能存在。
         columns = 'date, stime, etime, title, description, teacher, teacher_id'
         values = (DATE, '10:00', '11:00', 'Python', 'lesson', 'teacher', OWNER)
+        insert = f'INSERT INTO schedule ({columns}) VALUES (%s, %s, %s, %s, %s, %s, %s)'
+        query(insert, values)  # 第一筆必須成功，之後的重複錯誤才代表結構禁止重複。
         try:
-            for _ in range(3):
-                query(f'INSERT INTO schedule ({columns}) VALUES (%s, %s, %s, %s, %s, %s, %s)', values)
+            query(insert, values)
+            query(insert, values)
         except Error as error:
             if error.errno != errorcode.ER_DUP_ENTRY:
                 raise

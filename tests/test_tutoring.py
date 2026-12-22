@@ -830,6 +830,7 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(app.bot, 'get_channel', return_value=channel), \
                 patch.object(events, '_tag_message_ready', False), \
                 patch.object(events, '_startup_announced', False), \
+                patch.object(events, '_commands_synced', True, create=True), \
                 patch.object(tutoring.check_expired_tutoring_requests, 'is_running', return_value=True), \
                 patch.object(tutoring.delete_archived_tutoring_channels, 'is_running', return_value=True), \
                 patch.object(schedule.send_daily_schedule, 'is_running', return_value=True):

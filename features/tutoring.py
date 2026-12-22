@@ -34,7 +34,8 @@ def tutoring_lock(kind, record_id):
 async def tutoring_mention(user):
     if await asyncio.to_thread(tag_preference.can_tag_user, user.id):
         return user.mention
-    return f"@{user.display_name}"
+    # 暱稱可自訂，避免組成 @everyone 或其他人的提及。
+    return discord.utils.escape_mentions(f"@{user.display_name}")
 
 
 async def notify_tutoring_user(user_id, content=None, *, embed=None):

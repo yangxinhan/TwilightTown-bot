@@ -1,5 +1,12 @@
 """Schedule persistence. Call these blocking operations with asyncio.to_thread."""
 
+import functools
+import random
+import time
+from datetime import timedelta
+
+from mysql.connector import Error, errorcode
+
 from tutoring_store import BaseStore
 
 # Results of the write operations.
@@ -11,6 +18,38 @@ NOT_OWNER = 'not_owner'
 # The slot has lessons created before teacher_id existed; nobody can claim them
 # by display name, so an administrator has to backfill the owner.
 OWNER_MISSING = 'owner_missing'
+# Several of the caller's lessons match; they must say which one.
+AMBIGUOUS = 'ambiguous'
+
+DEADLOCK_ATTEMPTS = 3
+
+
+def retry_deadlock(operation):
+    """Rerun a transaction that InnoDB rolled back as a deadlock victim.
+
+    Locking reads of an empty slot take gap locks, so two unrelated writes can
+    deadlock. The whole transaction was undone, so repeating it is safe.
+    """
+    @functools.wraps(operation)
+    def wrapper(*args, **kwargs):
+        for attempt in range(1, DEADLOCK_ATTEMPTS + 1):
+            try:
+                return operation(*args, **kwargs)
+            except Error as error:
+                if error.errno != errorcode.ER_LOCK_DEADLOCK or attempt == DEADLOCK_ATTEMPTS:
+                    raise
+            time.sleep(random.uniform(0.02, 0.1) * attempt)
+    return wrapper
+
+
+def _minutes(value):
+    """Compare TIME columns (timedelta) with HH:MM input."""
+    if value is None:
+        return None  # Lessons older than the etime column.
+    if isinstance(value, timedelta):
+        return int(value.total_seconds()) // 60
+    hours, minutes = str(value).split(':')[:2]
+    return int(hours) * 60 + int(minutes)
 
 
 class ScheduleStore(BaseStore):
@@ -23,6 +62,7 @@ class ScheduleStore(BaseStore):
             )
             return cursor.fetchall()
 
+    @retry_deadlock
     def add_lesson(self, date, stime, etime, title, description, teacher_id, teacher):
         with self._cursor(write=True) as cursor:
             # Legacy rows have no ID, so duplicates of them are matched by name.
@@ -43,30 +83,42 @@ class ScheduleStore(BaseStore):
             return OK
 
     @staticmethod
-    def _find_owned(cursor, date, stime, user_id):
-        """Return (status, lesson), locking the slot until the transaction ends."""
+    def _find_owned(cursor, date, stime, user_id, title, etime):
+        """Return (status, lesson), locking the slot until the transaction ends.
+
+        AMBIGUOUS returns the matching lessons instead of a single one.
+        """
         cursor.execute(
             """SELECT id, title, etime, description, teacher, teacher_id
                FROM schedule WHERE date = %s AND stime = %s ORDER BY id FOR UPDATE""",
             (date, stime),
         )
         lessons = cursor.fetchall()
-        for lesson in lessons:
-            if lesson['teacher_id'] == user_id:
-                return OK, lesson
+        owned = [lesson for lesson in lessons if lesson['teacher_id'] == user_id]
+        if owned:
+            matches = [lesson for lesson in owned
+                       if (not title or lesson['title'].strip() == title.strip())
+                       and (not etime or _minutes(lesson['etime']) == _minutes(etime))]
+            if not matches:
+                return NOT_FOUND, None
+            # Lessons equal in title and both times are interchangeable.
+            if len({(lesson['title'], _minutes(lesson['etime'])) for lesson in matches}) > 1:
+                return AMBIGUOUS, matches
+            return OK, matches[0]
         if not lessons:
             return NOT_FOUND, None
         if any(lesson['teacher_id'] is None for lesson in lessons):
             return OWNER_MISSING, None
         return NOT_OWNER, None
 
-    def edit_lesson(self, date, stime, user_id, *, new_date=None, new_stime=None,
+    @retry_deadlock
+    def edit_lesson(self, date, stime, user_id, *, title=None, etime=None, new_date=None, new_stime=None,
                     new_etime=None, new_title=None, new_description=None):
-        """Return (status, lesson as it was before the edit)."""
+        """Return (status, lesson before the edit), or the choices when ambiguous."""
         with self._cursor(write=True) as cursor:
-            status, lesson = self._find_owned(cursor, date, stime, user_id)
+            status, lesson = self._find_owned(cursor, date, stime, user_id, title, etime)
             if status != OK:
-                return status, None
+                return status, lesson
             update_date = new_date or date
             update_stime = new_stime or stime
             update_etime = new_etime or lesson['etime']
@@ -92,10 +144,11 @@ class ScheduleStore(BaseStore):
             )
             return OK, lesson
 
-    def cancel_lesson(self, date, stime, user_id):
-        """Return (status, cancelled lesson)."""
+    @retry_deadlock
+    def cancel_lesson(self, date, stime, user_id, *, title=None, etime=None):
+        """Return (status, cancelled lesson), or the choices when ambiguous."""
         with self._cursor(write=True) as cursor:
-            status, lesson = self._find_owned(cursor, date, stime, user_id)
+            status, lesson = self._find_owned(cursor, date, stime, user_id, title, etime)
             if status == OK:
                 cursor.execute("DELETE FROM schedule WHERE id = %s", (lesson['id'],))
             return status, lesson

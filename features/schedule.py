@@ -103,8 +103,12 @@ async def report_schedule_db_error(interaction, action, error, *, connect_action
     await bot_logging.send_log(f"❌ {action}失敗: {error}", "ERROR")
 
 
-def schedule_refusal(status, verb, date, stime):
+def schedule_refusal(status, verb, date, stime, lessons=None):
     """修改／取消被拒絕時的回覆。"""
+    if status == schedule_results.AMBIGUOUS:
+        choices = "\n".join(f"• {lesson['title']}（結束時間 {format_lesson_time(lesson['etime'])}）" for lesson in lessons)
+        return (f"❌ 您在 {date} {stime} 有多堂課程，尚未{verb}任何課程。"
+                f"請加上 `title`（標題也相同時再加 `etime`）指定其中一堂：\n{choices}")[:2000]
     if status == schedule_results.NOT_OWNER:
         return f"❌ 您只能{verb}自己的課程。"
     if status == schedule_results.OWNER_MISSING:
@@ -208,11 +212,14 @@ async def view_schedule(interaction: discord.Interaction, date: str):
     new_stime="新的課程開始時間 (格式：HH:MM，留空則不改)",
     new_etime="新的課程結束時間 (格式：HH:MM，留空則不改)",
     new_title="新的課程標題 (留空則不改)",
-    new_description="新的課程內容說明 (留空則不改)"
+    new_description="新的課程內容說明 (留空則不改)",
+    title="要修改的課程標題 (同一時段有多堂自己的課時填寫)",
+    etime="要修改的課程結束時間 (格式：HH:MM，標題也相同時填寫)"
 )
 async def edit_class(interaction: discord.Interaction, date: str, stime: str,
                      new_date: str = None, new_stime: str = None, new_etime: str = None,
-                     new_title: str = None, new_description: str = None):
+                     new_title: str = None, new_description: str = None,
+                     title: str = None, etime: str = None):
     if interaction.guild is None:
         await interaction.response.send_message("❌ 請在伺服器中使用此指令。", ephemeral=True)
         return
@@ -226,6 +233,9 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         # 驗證原始日期與時間格式
         datetime.strptime(date, "%Y-%m-%d")
         datetime.strptime(stime, "%H:%M")
+
+        if etime:
+            datetime.strptime(etime, "%H:%M")
 
         # 驗證新的日期與時間格式（如果提供）
         if new_date:
@@ -243,7 +253,7 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         status, course = await asyncio.to_thread(
             schedule_store.edit_lesson, date, stime, interaction.user.id,
             new_date=new_date, new_stime=new_stime, new_etime=new_etime,
-            new_title=new_title, new_description=new_description,
+            new_title=new_title, new_description=new_description, title=title, etime=etime,
         )
     except Error as e:
         await report_schedule_db_error(interaction, "修改課程", e)
@@ -252,7 +262,7 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         await interaction.followup.send("❌ 修改後的課程與其他課程衝突，請檢查時間。", ephemeral=True)
         return
     if status != schedule_results.OK:
-        await interaction.followup.send(schedule_refusal(status, "修改", date, stime), ephemeral=True)
+        await interaction.followup.send(schedule_refusal(status, "修改", date, stime, course), ephemeral=True)
         return
 
     # 構建修改摘要
@@ -281,9 +291,12 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
 @schedule_group.command(name="cancel", description="取消一堂課")
 @app_commands.describe(
     date="課程日期 (格式：YYYY-MM-DD)",
-    time="課程時間 (格式：HH:MM)"
+    time="課程時間 (格式：HH:MM)",
+    title="要取消的課程標題 (同一時段有多堂自己的課時填寫)",
+    etime="要取消的課程結束時間 (格式：HH:MM，標題也相同時填寫)"
 )
-async def cancel_class(interaction: discord.Interaction, date: str, time: str):
+async def cancel_class(interaction: discord.Interaction, date: str, time: str,
+                       title: str = None, etime: str = None):
     if interaction.guild is None:
         await interaction.response.send_message("❌ 請在伺服器中使用此指令。", ephemeral=True)
         return
@@ -296,6 +309,8 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str):
     try:
         datetime.strptime(date, "%Y-%m-%d")
         datetime.strptime(time, "%H:%M")
+        if etime:
+            datetime.strptime(etime, "%H:%M")
     except ValueError:
         await interaction.response.send_message("日期或時間格式錯誤！請使用 `YYYY-MM-DD` 和 `HH:MM` 格式。", ephemeral=True)
         return
@@ -303,13 +318,13 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str):
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         status, course = await asyncio.to_thread(
-            schedule_store.cancel_lesson, date, time, interaction.user.id
+            schedule_store.cancel_lesson, date, time, interaction.user.id, title=title, etime=etime
         )
     except Error as e:
         await report_schedule_db_error(interaction, "取消課程", e)
         return
     if status != schedule_results.OK:
-        await interaction.followup.send(schedule_refusal(status, "取消", date, time), ephemeral=True)
+        await interaction.followup.send(schedule_refusal(status, "取消", date, time, course), ephemeral=True)
         return
 
     await interaction.followup.send(

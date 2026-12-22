@@ -424,6 +424,15 @@ async def dispatch_official_application(
         # 不應該執行到這裡，但為了安全起見
         embed = discord.Embed(title="站務申請", color=discord.Color.default())
 
+    # 身分與權限申請以實際送出者為準，表單內的 ID 可能是別人的。
+    submitter_note = ""
+    if app_type in ("identity_change", "permission_change"):
+        submitter = f"<@{interaction.user.id}>（ID: {interaction.user.id}）"
+        if str(app_data.get("discord_id", "")).strip() != str(interaction.user.id):
+            submitter += "\n⚠️ 與填寫的 Discord ID 不同，請先確認身分。"
+        embed.insert_field_at(1, name="實際送出者", value=submitter, inline=False)
+        submitter_note = f"，實際送出者 ID：{interaction.user.id}"
+
     # 添加匿名標籤
     if is_anonymous:
         embed.add_field(name="提交方式", value="✅ 匿名提交", inline=False)
@@ -435,7 +444,7 @@ async def dispatch_official_application(
 
     await admin_channel.send(embed=embed)
     await interaction.followup.send("✅ 您的申請已成功提交，感謝您的支持！", ephemeral=True)
-    log_msg = f"✅ 收到一則站務申請：{app_type}，提交方式：{'匿名' if is_anonymous else '非匿名'}，提交人：{discord_id_display}"
+    log_msg = f"✅ 收到一則站務申請：{app_type}，提交方式：{'匿名' if is_anonymous else '非匿名'}，提交人：{discord_id_display}{submitter_note}"
     await bot_logging.send_log(log_msg, "SUCCESS")
 
 
@@ -493,7 +502,8 @@ async def dispatch_anonymous_report(
 
     await admin_channel.send(**send_kwargs)
     await interaction.followup.send("您的檢舉已匿名送出，管理團隊將會進行處理，感謝您的回報。", ephemeral=True)
-    log_msg = f"⚠️ 收到一則匿名檢舉，對象：{target_user_display}，附件數量：{len(files_to_forward)}"
+    # 日誌不記錄對象，也不記錄誰開啟 /apply，避免由時間推測檢舉人。
+    log_msg = f"⚠️ 收到一則匿名檢舉，附件數量：{len(files_to_forward)}"
     await bot_logging.send_log(log_msg, "WARNING")
 
 
@@ -507,4 +517,4 @@ async def official_application(interaction: discord.Interaction):
         view=ApplicationTypeView(),
         ephemeral=True
     )
-    await bot_logging.send_log(f"📝 使用者 {interaction.user.name} (ID: {interaction.user.id}) 開啟了站務申請系統", "INFO")
+    await bot_logging.send_log("📝 有使用者開啟了站務申請系統", "INFO")

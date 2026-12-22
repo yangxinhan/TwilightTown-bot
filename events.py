@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 
 import discord
+from discord.ext import tasks
 
 import bot_logging
 import config
@@ -14,6 +15,7 @@ from features import schedule, tag_preference, tutoring
 OUTAGE_NOTICE_SECONDS = 30
 # 目前斷線的事件，重新連線時觸發；None 代表連線正常。
 _outage = None
+_commands_synced = False
 _startup_announced = False
 _tag_message_ready = False
 _tag_message_lock = asyncio.Lock()
@@ -27,11 +29,32 @@ async def setup_hook():
     bot.add_view(tutoring.CloseTutoringChannelView())
     bot.add_view(tag_preference.TagPreferenceView())
     # The channel cache is still empty here, so log locally only.
+    await sync_commands()
+
+
+async def sync_commands():
+    """回傳錯誤；None 代表同步成功。"""
+    global _commands_synced
     try:
         synced = await bot.tree.sync()
-        bot_logging.logger.info("✅ 已同步 %d 個指令", len(synced))
-    except Exception:
+    except Exception as e:
         bot_logging.logger.exception("❌ 指令同步失敗")
+        return e
+    _commands_synced = True
+    bot_logging.logger.info("✅ 已同步 %d 個指令", len(synced))
+    return None
+
+
+@tasks.loop(minutes=5)
+async def retry_command_sync():
+    """啟動時同步失敗才會執行，成功後停止。"""
+    error = await sync_commands()
+    if error is None:
+        await bot_logging.send_log("指令重新同步成功", "SUCCESS")
+        retry_command_sync.stop()
+    elif retry_command_sync.current_loop == 0:
+        # 只在第一次通知頻道，後續失敗記錄於本機日誌。
+        await bot_logging.send_log(f"❌ 指令同步失敗，將每 5 分鐘重試: {error}", "ERROR")
 
 
 @bot.event
@@ -44,6 +67,9 @@ async def on_ready():
     if not _startup_announced:
         _startup_announced = True
         await bot_logging.send_log(f"✅ Bot 已啟動並就緒。版本：{bot.user.name}", "SUCCESS")
+
+    if not _commands_synced and not retry_command_sync.is_running():
+        retry_command_sync.start()
 
     # 在 Bot 首次啟動時發送 Tag 偏好設置消息
     async with _tag_message_lock:
@@ -92,6 +118,7 @@ async def on_disconnect():
     _outage = reconnected = asyncio.Event()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + OUTAGE_NOTICE_SECONDS
+    started_at = datetime.now(timezone.utc)
     await bot_logging.send_log("⚠️ Bot 已斷線", "WARNING")
 
     try:
@@ -103,18 +130,36 @@ async def on_disconnect():
         return
 
     await bot_logging.send_log("❌ Bot仍未重新連接，發送斷線通知", "ERROR")
+    # 發送訊息到指定頻道
+    notification_channel = bot.get_channel(config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
+    if not notification_channel:
+        bot_logging.logger.warning("找不到斷線通知頻道 (ID: %s)", config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
+        return
+    embed = discord.Embed(
+        title="🔴 機器人掛掉了",
+        description="機器人已持續斷線超過 30 秒，請檢查伺服器狀態。",
+        color=discord.Color.red(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text="如果持續無法連接，請聯絡管理員檢查網路或伺服器")
+    if not await _send_outage_notice(notification_channel, embed):
+        # 主機本身斷網時送不出去，恢復連線後補發。
+        await reconnected.wait()
+        ended_at = datetime.now(timezone.utc)
+        await _send_outage_notice(notification_channel, discord.Embed(
+            title="🟠 機器人曾經斷線",
+            description=f"機器人於 {discord.utils.format_dt(started_at)} 至 {discord.utils.format_dt(ended_at)} 斷線，"
+                        "當時無法發送通知，現已恢復連線。",
+            color=discord.Color.orange(),
+            timestamp=ended_at
+        ))
+
+
+async def _send_outage_notice(channel, embed) -> bool:
     try:
-        # 發送訊息到指定頻道
-        notification_channel = bot.get_channel(config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
-        if notification_channel:
-            embed = discord.Embed(
-                title="🔴 機器人掛掉了",
-                description="機器人已持續斷線超過 30 秒，請檢查伺服器狀態。",
-                color=discord.Color.red(),
-                timestamp=datetime.now(timezone.utc)
-            )
-            embed.set_footer(text="如果持續無法連接，請聯絡管理員檢查網路或伺服器")
-            await notification_channel.send(embed=embed)
-            await bot_logging.send_log(f"✅ 斷線通知已發送到 {notification_channel.name}", "SUCCESS")
+        await channel.send(embed=embed)
     except Exception as e:
         await bot_logging.send_log(f"❌ 無法發送斷線訊息: {e}", "ERROR")
+        return False
+    await bot_logging.send_log(f"✅ 斷線通知已發送到 {channel.name}", "SUCCESS")
+    return True

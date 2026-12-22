@@ -16,6 +16,7 @@ from test_tutoring import app, http_error, member
 import bot_logging
 import database
 import events
+import schedule_store
 from features import schedule, tutoring
 from schedule_store import ScheduleStore
 
@@ -58,6 +59,7 @@ class SqliteDatabase:
         )
         self.raw.commit()
         self.fail_on = None
+        self.commit_errors = []
         self.commits = self.rollbacks = self.closes = 0
         self.threads = []
 
@@ -66,6 +68,8 @@ class SqliteDatabase:
         return SqliteCursor(self)
 
     def commit(self):
+        if self.commit_errors:
+            raise self.commit_errors.pop(0)
         self.commits += 1
         self.raw.commit()
 
@@ -117,8 +121,8 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
     async def edit(self, interaction, **changes):
         await schedule.edit_class.callback(interaction, '2026-11-25', '10:00', **changes)
 
-    async def cancel(self, interaction):
-        await schedule.cancel_class.callback(interaction, '2026-11-25', '10:00')
+    async def cancel(self, interaction, **choice):
+        await schedule.cancel_class.callback(interaction, '2026-11-25', '10:00', **choice)
 
     async def test_add_records_owner_id_and_rejects_exact_duplicate(self):
         first, second = self.interaction(), self.interaction(name='renamed')
@@ -184,11 +188,72 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         self.database.insert(teacher='other', teacher_id=31)
         self.database.insert(teacher='legacy', teacher_id=None)
         self.database.insert()
-        self.database.insert(title='Second', etime='12:00')
         interaction = self.interaction()
         await self.cancel(interaction)
         self.assertIn('Python', self.reply(interaction))
-        self.assertEqual([r['id'] for r in self.database.rows()], [1, 2, 4])
+        self.assertEqual([r['id'] for r in self.database.rows()], [1, 2])
+
+    async def test_several_own_lessons_need_a_title(self):
+        self.database.insert()
+        self.database.insert(title='Rust', etime='12:00')
+        before = self.database.rows()
+        for action in (self.edit, self.cancel):
+            interaction = self.interaction()
+            await action(interaction)
+            for text in ('多堂', 'Python', 'Rust', '12:00'):
+                self.assertIn(text, self.reply(interaction))
+        self.assertEqual(self.database.rows(), before)
+        await self.edit(self.interaction(), title='Rust', new_description='changed')
+        self.assertEqual([r['description'] for r in self.database.rows()], ['lesson', 'changed'])
+        unknown = self.interaction()
+        await self.cancel(unknown, title='Go')
+        self.assertIn('沒有找到課程', self.reply(unknown))
+        await self.cancel(self.interaction(), title='Rust')
+        self.assertEqual([r['title'] for r in self.database.rows()], ['Python'])
+
+    async def test_same_title_needs_end_time(self):
+        self.database.insert()
+        self.database.insert(etime='12:00')
+        interaction = self.interaction()
+        await self.cancel(interaction, title='Python')
+        self.assertIn('多堂', self.reply(interaction))
+        await self.cancel(self.interaction(), title='Python', etime='12:00')
+        self.assertEqual([r['etime'] for r in self.database.rows()], ['11:00'])
+
+    async def test_identical_lessons_can_still_be_cancelled(self):
+        self.database.insert()
+        self.database.insert()
+        await self.cancel(self.interaction())
+        self.assertEqual(len(self.database.rows()), 1)
+
+    async def test_deadlock_is_retried_and_other_errors_are_not(self):
+        for errno, attempts, saved in ((1213, 2, True), (1205, 1, False)):
+            with self.subTest(errno=errno):
+                self.database.raw.execute('DELETE FROM schedule')
+                self.database.raw.commit()
+                self.database.closes = 0
+                self.database.commit_errors = [Error('failed', errno=errno)]
+                interaction = self.interaction()
+                await self.add(interaction)
+                self.assertEqual(self.database.closes, attempts)
+                self.assertEqual(len(self.database.rows()), int(saved))
+                self.assertIn('已成功新增' if saved else '稍後重試', self.reply(interaction))
+
+    async def test_repeated_deadlock_gives_up(self):
+        self.database.commit_errors = [Error('failed', errno=1213) for _ in range(5)]
+        interaction = self.interaction()
+        await self.add(interaction)
+        self.assertEqual(self.database.closes, 3)
+        self.assertIn('稍後重試', self.reply(interaction))
+        self.assertEqual(self.database.rows(), [])
+
+    async def test_lesson_without_end_time_can_be_cancelled(self):
+        self.database.insert(etime=None)
+        await self.cancel(self.interaction())
+        self.assertEqual(self.database.rows(), [])
+
+    def test_end_time_matches_timedelta_columns(self):
+        self.assertEqual(schedule_store._minutes(timedelta(hours=9, minutes=5)), schedule_store._minutes('09:05'))
 
     async def test_write_failure_rolls_back_with_generic_reply(self):
         self.database.insert()
@@ -376,6 +441,7 @@ class StartupOnceTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(bot_logging, 'send_log', AsyncMock()), patch.object(bot_logging, 'logger', Mock()),
                      patch.object(events, '_tag_message_ready', False),
                      patch.object(events, '_startup_announced', False),
+                     patch.object(events, '_commands_synced', True),
                      patch.object(tutoring.check_expired_tutoring_requests, 'is_running', return_value=True),
                      patch.object(tutoring.delete_archived_tutoring_channels, 'is_running', return_value=True),
                      patch.object(schedule.send_daily_schedule, 'is_running', return_value=True)):

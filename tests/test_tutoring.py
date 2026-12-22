@@ -23,6 +23,11 @@ CONFIG_IDS = (
 with patch('dotenv.load_dotenv'), patch.dict(os.environ, dict.fromkeys(CONFIG_IDS, '1')):
     import bot as app
 
+import bot_logging
+import config
+import database
+import events
+from features import applications, schedule, tag_preference, tutoring
 from tutoring_store import TutoringStore
 
 
@@ -72,11 +77,11 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store = MemoryStore()
         self.patches = [
-            patch.object(app, 'tutoring_store', self.store),
-            patch.object(app, 'send_log', AsyncMock()),
-            patch.object(app, 'notify_tutoring_user', AsyncMock()),
-            patch.object(app, 'tutoring_mention', AsyncMock(side_effect=lambda user: user.mention)),
-            patch.object(app, 'logger', Mock()),
+            patch.object(tutoring, 'tutoring_store', self.store),
+            patch.object(bot_logging, 'send_log', AsyncMock()),
+            patch.object(tutoring, 'notify_tutoring_user', AsyncMock()),
+            patch.object(tutoring, 'tutoring_mention', AsyncMock(side_effect=lambda user: user.mention)),
+            patch.object(bot_logging, 'logger', Mock()),
         ]
         for item in self.patches:
             item.start()
@@ -109,8 +114,8 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_concurrent_accepts_from_fresh_views_create_one_channel(self):
         first, second = self.interaction(), self.interaction(user=member(31))
-        await asyncio.gather(app.TutoringRequestView().accept.callback(first),
-                             app.TutoringRequestView().accept.callback(second))
+        await asyncio.gather(tutoring.TutoringRequestView().accept.callback(first),
+                             tutoring.TutoringRequestView().accept.callback(second))
         self.guild.create_text_channel.assert_awaited_once()
         self.assertEqual(self.store.finishes, 1)
         self.assertEqual(self.store.request['status'], 'accepted')
@@ -118,44 +123,44 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         first.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
 
     async def test_accept_and_decline_cannot_both_succeed(self):
-        await asyncio.gather(app.TutoringRequestView().accept.callback(self.interaction()),
-                             app.TutoringRequestView().decline.callback(self.interaction()))
+        await asyncio.gather(tutoring.TutoringRequestView().accept.callback(self.interaction()),
+                             tutoring.TutoringRequestView().decline.callback(self.interaction()))
         self.assertEqual(self.store.finishes, 1)
         self.assertIn(self.store.request['status'], ('accepted', 'declined'))
 
     async def test_restart_view_uses_persisted_preferred_tutor(self):
         self.store.request['preferred_tutor_id'] = 31
         interaction = self.interaction()
-        await app.TutoringRequestView().accept.callback(interaction)
+        await tutoring.TutoringRequestView().accept.callback(interaction)
         self.guild.create_text_channel.assert_not_awaited()
         self.assertEqual(self.store.request['status'], 'pending')
         self.assertIn('指定', interaction.followup.send.call_args.args[0])
 
     async def test_self_accept_and_non_tutor_are_denied(self):
         for user in (member(20), member(31, tutor=False)):
-            await app.TutoringRequestView().accept.callback(self.interaction(user=user))
+            await tutoring.TutoringRequestView().accept.callback(self.interaction(user=user))
         self.guild.create_text_channel.assert_not_awaited()
 
     async def test_expired_request_is_denied_before_background_check(self):
         self.store.request['expired'] = True
-        await app.TutoringRequestView().accept.callback(self.interaction())
+        await tutoring.TutoringRequestView().accept.callback(self.interaction())
         self.guild.create_text_channel.assert_not_awaited()
 
     async def test_create_channel_failure_leaves_request_pending(self):
         self.guild.create_text_channel.side_effect = http_error()
-        await app.TutoringRequestView().accept.callback(self.interaction())
+        await tutoring.TutoringRequestView().accept.callback(self.interaction())
         self.assertEqual(self.store.request['status'], 'pending')
         self.assertFalse(self.store.channels)
 
     async def test_welcome_failure_removes_unrecorded_channel(self):
         self.channel.send.side_effect = http_error()
-        await app.TutoringRequestView().accept.callback(self.interaction())
+        await tutoring.TutoringRequestView().accept.callback(self.interaction())
         self.channel.delete.assert_awaited_once()
         self.assertEqual(self.store.request['status'], 'pending')
 
     async def test_database_failure_removes_unrecorded_channel(self):
         with patch.object(self.store, 'finish_request', side_effect=Error('insert failed')):
-            await app.TutoringRequestView().accept.callback(self.interaction())
+            await tutoring.TutoringRequestView().accept.callback(self.interaction())
         self.channel.delete.assert_awaited_once()
         self.assertEqual(self.store.request['status'], 'pending')
 
@@ -167,19 +172,19 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
             raise Error('commit response lost')
 
         with patch.object(self.store, 'finish_request', side_effect=commit_then_disconnect):
-            await app.TutoringRequestView().accept.callback(self.interaction())
+            await tutoring.TutoringRequestView().accept.callback(self.interaction())
         self.channel.delete.assert_not_awaited()
         self.assertEqual(self.store.request['status'], 'accepted')
-        app.notify_tutoring_user.assert_awaited_once()
+        tutoring.notify_tutoring_user.assert_awaited_once()
 
     async def test_unknown_commit_outcome_keeps_channel_for_reconciliation(self):
         interaction = self.interaction()
         with patch.object(self.store, 'finish_request', side_effect=Error('commit lost')), \
                 patch.object(self.store, 'get_channel', side_effect=Error('DB offline')):
-            await app.TutoringRequestView().accept.callback(interaction)
+            await tutoring.TutoringRequestView().accept.callback(interaction)
         self.channel.delete.assert_not_awaited()
         self.assertIn('核對', interaction.followup.send.call_args.args[0])
-        app.notify_tutoring_user.assert_not_awaited()
+        tutoring.notify_tutoring_user.assert_not_awaited()
 
     async def test_request_expiring_during_channel_creation_is_not_accepted(self):
         async def create(*args, **kwargs):
@@ -187,23 +192,23 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
             return self.channel
 
         self.guild.create_text_channel.side_effect = create
-        await app.TutoringRequestView().accept.callback(self.interaction())
+        await tutoring.TutoringRequestView().accept.callback(self.interaction())
         self.channel.delete.assert_awaited_once()
         self.assertEqual(self.store.request['status'], 'pending')
 
     async def test_message_edit_failure_does_not_undo_acceptance(self):
         interaction = self.interaction()
         interaction.message.edit.side_effect = http_error()
-        await app.TutoringRequestView().accept.callback(interaction)
+        await tutoring.TutoringRequestView().accept.callback(interaction)
         self.assertEqual(self.store.request['status'], 'accepted')
         self.channel.delete.assert_not_awaited()
-        app.notify_tutoring_user.assert_awaited_once()
+        tutoring.notify_tutoring_user.assert_awaited_once()
 
     async def test_close_after_restart_restores_participants_and_is_idempotent(self):
         self.store.channels[200] = dict(applicant_id=20, tutor_id=30, status='active')
         interaction = self.interaction(channel_id=200)
-        await app.CloseTutoringChannelView().close_channel.callback(interaction)
-        await app.CloseTutoringChannelView().close_channel.callback(self.interaction(channel_id=200))
+        await tutoring.CloseTutoringChannelView().close_channel.callback(interaction)
+        await tutoring.CloseTutoringChannelView().close_channel.callback(self.interaction(channel_id=200))
         self.channel.edit.assert_awaited_once()
         permissions = self.channel.edit.call_args.kwargs['overwrites']
         self.assertFalse(permissions[self.applicant].send_messages)
@@ -213,19 +218,19 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unrelated_member_cannot_close_channel(self):
         self.store.channels[200] = dict(applicant_id=20, tutor_id=30, status='active')
-        await app.CloseTutoringChannelView().close_channel.callback(self.interaction(user=member(31), channel_id=200))
+        await tutoring.CloseTutoringChannelView().close_channel.callback(self.interaction(user=member(31), channel_id=200))
         self.channel.edit.assert_not_awaited()
 
     async def test_archive_permission_failure_keeps_channel_active(self):
         self.store.channels[200] = dict(applicant_id=20, tutor_id=30, status='active')
         self.channel.edit.side_effect = http_error()
-        await app.CloseTutoringChannelView().close_channel.callback(self.interaction(channel_id=200))
+        await tutoring.CloseTutoringChannelView().close_channel.callback(self.interaction(channel_id=200))
         self.assertEqual(self.store.channels[200]['status'], 'active')
 
     async def test_archive_retains_member_overwrite_when_applicant_left(self):
         self.store.channels[200] = dict(applicant_id=20, tutor_id=30, status='active')
         self.guild.get_member.side_effect = lambda user_id: self.tutor if user_id == 30 else None
-        await app.CloseTutoringChannelView().close_channel.callback(self.interaction(channel_id=200))
+        await tutoring.CloseTutoringChannelView().close_channel.callback(self.interaction(channel_id=200))
         permissions = self.channel.edit.call_args.kwargs['overwrites']
         target = next(target for target in permissions if target.id == 20)
         self.assertIs(target.type, discord.Member)
@@ -242,13 +247,15 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
             return read(message_id)
 
         with patch.object(self.store, 'get_request', side_effect=get_request):
-            await app.TutoringRequestView().decline.callback(self.interaction())
+            await tutoring.TutoringRequestView().decline.callback(self.interaction())
         self.assertTrue(threads)
         self.assertNotIn(main_thread, threads)
 
     async def test_setup_registers_stateless_persistent_views(self):
-        with patch.object(app.bot, 'add_view') as add_view:
+        with patch.object(app.bot, 'add_view') as add_view, \
+                patch.object(app.bot.tree, 'sync', AsyncMock(return_value=[])) as sync:
             await app.bot.setup_hook()
+        sync.assert_not_awaited()
         self.assertEqual(add_view.call_count, 3)
         self.assertTrue(all(call.args[0].is_persistent() for call in add_view.call_args_list))
 
@@ -259,36 +266,36 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         request_channel = SimpleNamespace(send=AsyncMock(return_value=message))
         self.guild.get_channel.return_value = request_channel
         interaction = self.interaction(user=self.applicant)
-        modal = app.TutoringApplyModal()
+        modal = tutoring.TutoringApplyModal()
         modal.agreement._value = '同意'
         modal.topic._value = 'Python'
         modal.schedule._value = '週末'
-        with patch.object(app, 'tutoring_store', store):
+        with patch.object(tutoring, 'tutoring_store', store):
             await modal.on_submit(interaction)
         request_channel.send.assert_awaited_once()
         store.attach_message.assert_called_once_with(10, 100)
         message.edit.assert_awaited_once()
-        self.assertIsInstance(message.edit.call_args.kwargs['view'], app.TutoringRequestView)
+        self.assertIsInstance(message.edit.call_args.kwargs['view'], tutoring.TutoringRequestView)
 
     async def test_submission_failure_cleans_unpublished_record(self):
         store = Mock()
         store.create_request.return_value = 10
         self.guild.get_channel.return_value = SimpleNamespace(send=AsyncMock(side_effect=http_error()))
-        modal = app.TutoringApplyModal()
+        modal = tutoring.TutoringApplyModal()
         modal.agreement._value = '同意'
         modal.topic._value = 'Python'
         modal.schedule._value = '週末'
-        with patch.object(app, 'tutoring_store', store):
+        with patch.object(tutoring, 'tutoring_store', store):
             await modal.on_submit(self.interaction(user=self.applicant))
         store.discard_unpublished_request.assert_called_once_with(10)
 
     async def test_unresolved_tutor_does_not_silently_allow_any_tutor(self):
         store = Mock()
         self.guild.members = []
-        modal = app.TutoringApplyModal()
+        modal = tutoring.TutoringApplyModal()
         modal.agreement._value = '同意'
         modal.tutor._value = 'nonexistent'
-        with patch.object(app, 'tutoring_store', store):
+        with patch.object(tutoring, 'tutoring_store', store):
             await modal.on_submit(self.interaction(user=self.applicant))
         store.create_request.assert_not_called()
 
@@ -299,11 +306,11 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         store.get_request.return_value = dict(id=10)
         message = SimpleNamespace(id=100, edit=AsyncMock(), delete=AsyncMock())
         self.guild.get_channel.return_value = SimpleNamespace(send=AsyncMock(return_value=message))
-        modal = app.TutoringApplyModal()
+        modal = tutoring.TutoringApplyModal()
         modal.agreement._value = '同意'
         modal.topic._value = 'Python'
         modal.schedule._value = '週末'
-        with patch.object(app, 'tutoring_store', store):
+        with patch.object(tutoring, 'tutoring_store', store):
             await modal.on_submit(self.interaction(user=self.applicant))
         message.edit.assert_awaited_once()
         message.delete.assert_not_awaited()
@@ -316,12 +323,12 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         store.get_request.side_effect = Error('DB offline')
         message = SimpleNamespace(id=100, edit=AsyncMock(), delete=AsyncMock())
         self.guild.get_channel.return_value = SimpleNamespace(send=AsyncMock(return_value=message))
-        modal = app.TutoringApplyModal()
+        modal = tutoring.TutoringApplyModal()
         modal.agreement._value = '同意'
         modal.topic._value = 'Python'
         modal.schedule._value = '週末'
         interaction = self.interaction(user=self.applicant)
-        with patch.object(app, 'tutoring_store', store):
+        with patch.object(tutoring, 'tutoring_store', store):
             await modal.on_submit(interaction)
         message.edit.assert_not_awaited()
         message.delete.assert_not_awaited()
@@ -333,7 +340,7 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
             interaction = self.interaction(channel_id=200)
             if failed_edit:
                 interaction.message.edit.side_effect = http_error()
-            await app.CloseTutoringChannelView().close_channel.callback(interaction)
+            await tutoring.CloseTutoringChannelView().close_channel.callback(interaction)
             interaction.message.edit.assert_awaited_once_with(view=None)
             self.assertIn('已關閉', interaction.followup.send.call_args.args[0])
         self.channel.edit.assert_not_awaited()
@@ -349,7 +356,7 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         interaction = self.interaction(channel_id=200)
         with patch.object(self.store, 'close_channel', side_effect=commit_then_disconnect), \
                 patch.object(self.store, 'get_channel', wraps=self.store.get_channel) as read:
-            await app.CloseTutoringChannelView().close_channel.callback(interaction)
+            await tutoring.CloseTutoringChannelView().close_channel.callback(interaction)
         self.assertEqual(read.call_count, 2)
         self.assertIn('✅', interaction.followup.send.call_args.args[0])
         interaction.message.edit.assert_awaited_once_with(view=None)
@@ -361,7 +368,7 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
                 interaction = self.interaction(channel_id=200)
                 with patch.object(self.store, 'close_channel', side_effect=Error('commit failed')), \
                         patch.object(self.store, 'get_channel', side_effect=[record, confirmation]):
-                    await app.CloseTutoringChannelView().close_channel.callback(interaction)
+                    await tutoring.CloseTutoringChannelView().close_channel.callback(interaction)
                 self.assertIn('❌', interaction.followup.send.call_args.args[0])
                 interaction.message.edit.assert_not_awaited()
 
@@ -371,7 +378,7 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
         self.guild.fetch_member = AsyncMock(side_effect=discord.NotFound(
             SimpleNamespace(status=404, reason='Not Found'), 'Unknown Member'))
         interaction = self.interaction()
-        await app.TutoringRequestView().accept.callback(interaction)
+        await tutoring.TutoringRequestView().accept.callback(interaction)
         self.guild.create_text_channel.assert_not_awaited()
         self.assertIn('已離開伺服器', interaction.followup.send.call_args.args[0])
         self.assertEqual(self.store.request['status'], 'pending')
@@ -382,14 +389,14 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.store.request['status'] = 'pending'
                 interaction = self.interaction()
                 interaction.message.embeds[0].description = f'申請人：{display}'
-                await app.TutoringRequestView().decline.callback(interaction)
+                await tutoring.TutoringRequestView().decline.callback(interaction)
                 embed = interaction.message.edit.call_args.kwargs['embed']
                 self.assertIn(f'申請人：{display}', embed.description)
                 self.assertIn('已婉拒', embed.description)
 
     async def test_decline_resolves_member_when_description_is_absent(self):
         interaction = self.interaction()
-        await app.TutoringRequestView().decline.callback(interaction)
+        await tutoring.TutoringRequestView().decline.callback(interaction)
         embed = interaction.message.edit.call_args.kwargs['embed']
         self.assertIn(self.applicant.mention, embed.description)
 
@@ -507,8 +514,8 @@ class TutoringStoreTests(unittest.TestCase):
 class NotificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_blocked_dm_is_nonfatal(self):
         user = SimpleNamespace(send=AsyncMock(side_effect=http_error()))
-        with patch.object(app.bot, 'get_user', return_value=user), patch.object(app, 'logger'):
-            await app.notify_tutoring_user(20, 'accepted')
+        with patch.object(app.bot, 'get_user', return_value=user), patch.object(bot_logging, 'logger'):
+            await tutoring.notify_tutoring_user(20, 'accepted')
 
     async def test_expiry_is_committed_before_attempting_dm(self):
         request = dict(id=10, applicant_id=20, applicant_name='student',
@@ -521,11 +528,11 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         async def notify(*args, **kwargs):
             self.assertTrue(committed)
 
-        with patch.object(app, 'tutoring_store', store), \
+        with patch.object(tutoring, 'tutoring_store', store), \
                 patch.object(app.bot, 'get_channel', return_value=None), \
-                patch.object(app, 'notify_tutoring_user', side_effect=notify), \
-                patch.object(app, 'send_log', AsyncMock()):
-            await app.check_expired_tutoring_requests.coro()
+                patch.object(tutoring, 'notify_tutoring_user', side_effect=notify), \
+                patch.object(bot_logging, 'send_log', AsyncMock()):
+            await tutoring.check_expired_tutoring_requests.coro()
 
     async def test_abandoned_unpublished_requests_do_not_notify_applicants(self):
         store = Mock()
@@ -533,11 +540,11 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
             dict(id=10, applicant_id=20, message_id=None),
             dict(id=11, applicant_id=21, topic='Python', message_id=100),
         ]
-        with patch.object(app, 'tutoring_store', store), \
+        with patch.object(tutoring, 'tutoring_store', store), \
                 patch.object(app.bot, 'get_channel', return_value=None), \
-                patch.object(app, 'notify_tutoring_user', AsyncMock()) as notify, \
-                patch.object(app, 'send_log', AsyncMock()):
-            await app.check_expired_tutoring_requests.coro()
+                patch.object(tutoring, 'notify_tutoring_user', AsyncMock()) as notify, \
+                patch.object(bot_logging, 'send_log', AsyncMock()):
+            await tutoring.check_expired_tutoring_requests.coro()
         notify.assert_awaited_once()
         self.assertEqual(notify.call_args.args[0], 21)
 
@@ -551,7 +558,8 @@ sys.path.insert(0, {root!r})
 from unittest.mock import patch
 with patch('dotenv.load_dotenv') as dotenv, patch('mysql.connector.pooling.MySQLConnectionPool') as pool:
     import bot
-    assert bot.db_pool is None
+    import database
+    assert database.db_pool is None
     dotenv.assert_not_called()
     pool.assert_not_called()
 """
@@ -565,30 +573,30 @@ with patch('dotenv.load_dotenv') as dotenv, patch('mysql.connector.pooling.MySQL
     def test_startup_requires_settings_and_accepts_valid_environment(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, 'ADMIN_CHANNEL_ID'):
-                app.load_configuration(required=True)
+                config.load_configuration(required=True)
         env = dict.fromkeys(CONFIG_IDS, '1')
         env['DISCORD_BOT_TOKEN'] = 'test-token'
         # Restore module settings after validating startup parsing.
-        originals = {name: getattr(app, name) for name in (*CONFIG_IDS, 'LOG_CHANNEL_ID', 'DISCORD_BOT_TOKEN', 'DB_CONFIG')}
-        self.addCleanup(lambda: app.__dict__.update(originals))
+        originals = {name: getattr(config, name) for name in (*CONFIG_IDS, 'LOG_CHANNEL_ID', 'DISCORD_BOT_TOKEN', 'DB_CONFIG')}
+        self.addCleanup(lambda: config.__dict__.update(originals))
         with patch.dict(os.environ, env, clear=True):
-            app.load_configuration(required=True)
-            self.assertEqual(app.ADMIN_CHANNEL_ID, 1)
-            self.assertEqual(app.LOG_CHANNEL_ID, 0)
-            self.assertEqual(app.DISCORD_BOT_TOKEN, 'test-token')
+            config.load_configuration(required=True)
+            self.assertEqual(config.ADMIN_CHANNEL_ID, 1)
+            self.assertEqual(config.LOG_CHANNEL_ID, 0)
+            self.assertEqual(config.DISCORD_BOT_TOKEN, 'test-token')
 
     def test_file_logging_is_created_only_when_configured_and_is_idempotent(self):
-        logger = app.logger
+        logger = bot_logging.logger
         handlers, level = list(logger.handlers), logger.level
         original_directory = os.getcwd()
         try:
             with tempfile.TemporaryDirectory() as directory:
                 os.chdir(directory)
                 self.assertFalse(Path('logs/bot.log').exists())
-                app.configure_logging()
+                bot_logging.configure_logging()
                 self.assertTrue(Path('logs/bot.log').exists())
                 count = len(logger.handlers)
-                app.configure_logging()
+                bot_logging.configure_logging()
                 self.assertEqual(len(logger.handlers), count)
                 for handler in logger.handlers[:]:
                     if handler not in handlers:
@@ -600,9 +608,9 @@ with patch('dotenv.load_dotenv') as dotenv, patch('mysql.connector.pooling.MySQL
             logger.setLevel(level)
 
     def test_daily_schedule_runs_at_ten_in_utc_plus_eight(self):
-        self.assertIsNone(app.send_daily_schedule.hours)
-        self.assertEqual(len(app.send_daily_schedule.time), 1)
-        scheduled = app.send_daily_schedule.time[0]
+        self.assertIsNone(schedule.send_daily_schedule.hours)
+        self.assertEqual(len(schedule.send_daily_schedule.time), 1)
+        scheduled = schedule.send_daily_schedule.time[0]
         self.assertEqual((scheduled.hour, scheduled.minute), (10, 0))
         self.assertEqual(scheduled.utcoffset(), timedelta(hours=8))
 
@@ -612,8 +620,10 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.connection = Mock()
         self.cursor = self.connection.cursor.return_value
         self.cursor.fetchone.return_value = None
-        for item in (patch.object(app, 'get_db_connection', return_value=self.connection),
-                     patch.object(app, 'send_log', AsyncMock()), patch.object(app, 'logger', Mock()), patch('builtins.print')):
+        self.cursor.fetchall.return_value = []
+        for item in (patch.object(database, 'get_db_connection', return_value=self.connection),
+                     patch.object(schedule.schedule_store, 'connection_factory', return_value=self.connection),
+                     patch.object(bot_logging, 'send_log', AsyncMock()), patch.object(bot_logging, 'logger', Mock()), patch('builtins.print')):
             item.start()
             self.addCleanup(item.stop)
 
@@ -627,43 +637,50 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     def writes(self):
         return (
-            (app.add_class.callback, ('2026-11-25', '10:00', '11:00', 'Python', 'lesson')),
-            (app.edit_class.callback, ('2026-11-25', '10:00')),
-            (app.cancel_class.callback, ('2026-11-25', '10:00')),
+            (schedule.add_class.callback, ('2026-11-25', '10:00', '11:00', 'Python', 'lesson')),
+            (schedule.edit_class.callback, ('2026-11-25', '10:00')),
+            (schedule.cancel_class.callback, ('2026-11-25', '10:00')),
         )
 
     async def test_guild_only_commands_reject_dm_before_accessing_member_fields(self):
-        for callback, args in (*self.writes(), (app.setup_tag_preference.callback, ())):
+        for callback, args in (*self.writes(), (tag_preference.setup_tag_preference.callback, ())):
             with self.subTest(command=callback.__name__):
                 interaction = self.interaction(guild=False)
                 await callback(interaction, *args)
                 self.assertIn('伺服器', interaction.response.send_message.call_args.args[0])
-        app.get_db_connection.assert_not_called()
+        database.get_db_connection.assert_not_called()
+        schedule.schedule_store.connection_factory.assert_not_called()
 
     async def test_schedule_early_returns_close_each_resource_once(self):
         for callback, args in self.writes():
             for found in (False, True):
                 with self.subTest(command=callback.__name__, found=found):
                     self.connection.reset_mock()
-                    self.cursor.fetchone.return_value = dict(id=1, title='Python', etime='11:00', description='lesson') if found else None
+                    # add reads duplicates; edit and cancel read the lessons in the slot.
+                    existing = dict(id=1, title='Python', etime='11:00', description='lesson',
+                                    teacher='user-30', teacher_id=30)
+                    self.cursor.fetchall.return_value = [existing] if found else []
                     await callback(self.interaction(), *args)
                     self.cursor.close.assert_called_once()
                     self.connection.close.assert_called_once()
 
     async def test_schedule_writes_commit_and_close_once(self):
-        course = dict(id=1, title='Python', etime='11:00', description='lesson')
+        course = dict(id=1, title='Python', etime='11:00', description='lesson',
+                      teacher='user-30', teacher_id=30)
         for callback, args in self.writes():
             with self.subTest(command=callback.__name__):
                 self.connection.reset_mock()
-                self.cursor.fetchone.side_effect = [None] if callback is app.add_class.callback else [course, None]
+                reads = {schedule.add_class.callback: [[]], schedule.edit_class.callback: [[course], []],
+                         schedule.cancel_class.callback: [[course]]}
+                self.cursor.fetchall.side_effect = reads[callback]
                 await callback(self.interaction(), *args)
                 self.connection.commit.assert_called_once()
                 self.cursor.close.assert_called_once()
                 self.connection.close.assert_called_once()
 
     async def test_schedule_errors_are_generic_and_cleanup_survives_disconnect(self):
-        commands = (*self.writes(), (app.today_schedule.callback, ()),
-                    (app.view_schedule.callback, ('2026-11-25',)))
+        commands = (*self.writes(), (schedule.today_schedule.callback, ()),
+                    (schedule.view_schedule.callback, ('2026-11-25',)))
         for callback, args in commands:
             for cursor_failure in (False, True):
                 with self.subTest(command=callback.__name__, cursor_failure=cursor_failure):
@@ -675,7 +692,7 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.connection.close.side_effect = Error('connection disconnected')
                     interaction = self.interaction()
                     await callback(interaction, *args)
-                    response = interaction.followup.send if callback in (app.today_schedule.callback, app.view_schedule.callback) else interaction.response.send_message
+                    response = interaction.followup.send
                     self.assertNotIn('private DB details', response.call_args.args[0])
                     self.assertIn('稍後重試', response.call_args.args[0])
                     self.connection.close.assert_called_once()
@@ -686,9 +703,9 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 11, 25, 8, 30)
         self.cursor.fetchall.return_value = []
         channel = SimpleNamespace(send=AsyncMock())
-        with patch.object(app, 'datetime') as clock, patch.object(app.bot, 'get_channel', return_value=channel):
+        with patch.object(schedule, 'datetime') as clock, patch.object(app.bot, 'get_channel', return_value=channel):
             clock.now.return_value = now
-            await app.send_daily_schedule.coro()
+            await schedule.send_daily_schedule.coro()
         channel.send.assert_awaited_once()
         self.assertIn('2026-11-25', channel.send.call_args.kwargs['embed'].title)
         self.cursor.close.assert_called_once()
@@ -699,9 +716,9 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         interaction.user.guild_permissions = SimpleNamespace(administrator=True)
         channel = SimpleNamespace(send=AsyncMock(side_effect=Error('private DB details')))
         with patch.object(app.bot, 'get_channel', return_value=channel):
-            await app.setup_tag_preference.callback(interaction)
-        self.assertNotIn('private DB details', interaction.response.send_message.call_args.args[0])
-        self.assertIn('稍後重試', interaction.response.send_message.call_args.args[0])
+            await tag_preference.setup_tag_preference.callback(interaction)
+        self.assertNotIn('private DB details', interaction.followup.send.call_args.args[0])
+        self.assertIn('稍後重試', interaction.followup.send.call_args.args[0])
 
     async def test_tag_preferences_execute_off_thread_and_release_before_reply(self):
         main_thread = threading.get_ident()
@@ -716,7 +733,7 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.connection.close.assert_called_once()
 
                 interaction.followup.send.side_effect = reply
-                view = app.TagPreferenceView()
+                view = tag_preference.TagPreferenceView()
                 await (view.accept_tag if accepted else view.decline_tag).callback(interaction)
                 interaction.response.defer.assert_awaited_once()
                 self.connection.commit.assert_called_once()
@@ -733,7 +750,7 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.cursor.close.side_effect = Error('cursor disconnected')
                     self.connection.close.side_effect = Error('connection disconnected')
                     interaction = self.interaction()
-                    view = app.TagPreferenceView()
+                    view = tag_preference.TagPreferenceView()
                     await (view.accept_tag if accepted else view.decline_tag).callback(interaction)
                     self.assertIn('設定失敗', interaction.followup.send.call_args.args[0])
                     self.connection.rollback.assert_called_once()
@@ -756,10 +773,10 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
             write_connection.close.assert_called_once()
 
         channel.delete.side_effect = delete
-        with patch.object(app, 'get_db_connection', side_effect=[read_connection, write_connection]), \
+        with patch.object(database, 'get_db_connection', side_effect=[read_connection, write_connection]), \
                 patch.object(app.bot, 'get_channel', return_value=channel), \
-                patch.object(app, 'send_log', side_effect=log):
-            await app.delete_archived_tutoring_channels.coro()
+                patch.object(bot_logging, 'send_log', side_effect=log):
+            await tutoring.delete_archived_tutoring_channels.coro()
         channel.delete.assert_awaited_once()
         write_connection.commit.assert_called_once()
         write_cursor.close.assert_called_once()
@@ -773,7 +790,7 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.cursor.close.side_effect = Error('cursor disconnected')
                 self.connection.close.side_effect = Error('connection disconnected')
                 with patch.object(app.bot, 'get_channel') as get_channel:
-                    await app.delete_archived_tutoring_channels.coro()
+                    await tutoring.delete_archived_tutoring_channels.coro()
                 get_channel.assert_not_called()
                 self.connection.close.assert_called_once()
 
@@ -785,9 +802,9 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         write_connection.rollback.side_effect = Error('rollback disconnected')
         write_cursor.close.side_effect = Error('cursor disconnected')
         write_connection.close.side_effect = Error('connection disconnected')
-        with patch.object(app, 'get_db_connection', side_effect=[read_connection, write_connection]), \
+        with patch.object(database, 'get_db_connection', side_effect=[read_connection, write_connection]), \
                 patch.object(app.bot, 'get_channel', return_value=None):
-            await app.delete_archived_tutoring_channels.coro()
+            await tutoring.delete_archived_tutoring_channels.coro()
         write_connection.commit.assert_not_called()
         write_connection.rollback.assert_called_once()
         write_cursor.close.assert_called_once()
@@ -797,8 +814,8 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.cursor.fetchall.return_value = [dict(id=1, channel_id=200, channel_name='old')]
         channel = SimpleNamespace(delete=AsyncMock(side_effect=http_error()))
         with patch.object(app.bot, 'get_channel', return_value=channel), \
-                patch.object(app, 'mark_tutoring_channel_deleted') as mark:
-            await app.delete_archived_tutoring_channels.coro()
+                patch.object(tutoring, 'mark_tutoring_channel_deleted') as mark:
+            await tutoring.delete_archived_tutoring_channels.coro()
         mark.assert_not_called()
         self.connection.close.assert_called_once()
 
@@ -812,20 +829,22 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(app.bot._connection, 'user', user), \
                 patch.object(app.bot, 'change_presence', AsyncMock()), \
                 patch.object(app.bot, 'get_channel', return_value=channel), \
-                patch.object(app.bot.tree, 'sync', AsyncMock(return_value=[])), \
-                patch.object(app.check_expired_tutoring_requests, 'is_running', return_value=True), \
-                patch.object(app.delete_archived_tutoring_channels, 'is_running', return_value=True), \
-                patch.object(app.send_daily_schedule, 'is_running', return_value=True):
-            await app.on_ready()
+                patch.object(events, '_tag_message_ready', False), \
+                patch.object(events, '_startup_announced', False), \
+                patch.object(events, '_commands_synced', True, create=True), \
+                patch.object(tutoring.check_expired_tutoring_requests, 'is_running', return_value=True), \
+                patch.object(tutoring.delete_archived_tutoring_channels, 'is_running', return_value=True), \
+                patch.object(schedule.send_daily_schedule, 'is_running', return_value=True):
+            await events.on_ready()
         channel.send.assert_awaited_once()
 
 
 class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.channel = SimpleNamespace(send=AsyncMock())
-        for item in (patch.object(app, 'send_log', AsyncMock()), patch.object(app, 'logger', Mock()),
+        for item in (patch.object(bot_logging, 'send_log', AsyncMock()), patch.object(bot_logging, 'logger', Mock()),
                      patch.object(app.bot, 'get_channel', return_value=self.channel),
-                     patch.object(app, 'ADMIN_CHANNEL_ID', 1), patch('builtins.print')):
+                     patch.object(config, 'ADMIN_CHANNEL_ID', 1), patch('builtins.print')):
             item.start()
             self.addCleanup(item.stop)
 
@@ -837,11 +856,11 @@ class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_modal_inputs_fit_embed_fields_and_live_topic_column(self):
-        for modal_type in (app.IdentityChangeModal, app.PermissionChangeModal, app.TechIssueModal,
-                           app.VolunteerContactModal, app.AnonymousReportModal):
+        for modal_type in (applications.IdentityChangeModal, applications.PermissionChangeModal, applications.TechIssueModal,
+                           applications.VolunteerContactModal, applications.AnonymousReportModal):
             for field in modal_type().children:
                 self.assertLessEqual(field.max_length, 1024)
-        self.assertEqual(app.TutoringApplyModal().topic.max_length, 255)
+        self.assertEqual(tutoring.TutoringApplyModal().topic.max_length, 255)
 
     async def test_official_application_defers_before_network_and_uses_followup(self):
         interaction = self.interaction()
@@ -855,17 +874,17 @@ class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         self.channel.send.side_effect = send
         with patch.object(app.bot, 'fetch_user', side_effect=fetch_user):
-            await app.dispatch_official_application(interaction, dict(type='permission_change', discord_id='20', reason='reason'))
+            await applications.dispatch_official_application(interaction, dict(type='permission_change', discord_id='20', reason='reason'))
         interaction.followup.send.assert_awaited_once()
         interaction.response.send_message.assert_not_awaited()
 
     async def test_optional_discord_id_sets_accurate_anonymity(self):
-        for modal_type in (app.TechIssueModal, app.VolunteerContactModal):
+        for modal_type in (applications.TechIssueModal, applications.VolunteerContactModal):
             for value, anonymous in (('', True), ('  ', True), ('匿名', True), ('20', False)):
                 with self.subTest(modal=modal_type.__name__, value=value):
                     modal = modal_type()
                     modal.discord_id_input._value = value
-                    with patch.object(app, 'dispatch_official_application', AsyncMock()) as dispatch:
+                    with patch.object(applications, 'dispatch_official_application', AsyncMock()) as dispatch:
                         await modal.on_submit(self.interaction())
                     data = dispatch.call_args.args[1]
                     self.assertEqual(data['is_anonymous'], anonymous)
@@ -874,16 +893,16 @@ class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_rendered_official_fields_are_bounded_even_for_legacy_input(self):
         for app_type in ('identity_change', 'permission_change', 'tech_issue', 'volunteer_contact'):
             with self.subTest(app_type=app_type):
-                with patch.object(app, 'get_user_display_name', AsyncMock(return_value='x' * 1900)):
-                    await app.dispatch_official_application(self.interaction(), dict(
+                with patch.object(applications, 'get_user_display_name', AsyncMock(return_value='x' * 1900)):
+                    await applications.dispatch_official_application(self.interaction(), dict(
                         type=app_type, discord_id='20', reason='r' * 1900, issue='i' * 1900,
                         content='c' * 1900, document_link='d' * 1900))
                 embed = self.channel.send.call_args.kwargs['embed']
                 self.assertTrue(all(0 < len(field.value) <= 1024 for field in embed.fields))
 
     async def test_report_bounds_resolved_target_reason_and_combined_evidence(self):
-        with patch.object(app, 'get_user_display_name', AsyncMock(return_value='target' * 400)):
-            await app.dispatch_anonymous_report(self.interaction(), 'target', 'r' * 1900,
+        with patch.object(applications, 'get_user_display_name', AsyncMock(return_value='target' * 400)):
+            await applications.dispatch_anonymous_report(self.interaction(), 'target', 'r' * 1900,
                                                 additional_context='context' * 400)
         embed = self.channel.send.call_args.kwargs['embed']
         self.assertEqual([len(field.value) for field in embed.fields], [1024, 1024, 1024])
@@ -892,9 +911,9 @@ class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
         interaction = self.interaction()
         dm = SimpleNamespace(send=AsyncMock(side_effect=[None, http_error()]))
         interaction.user.create_dm.return_value = dm
-        modal = app.AttachmentUploadModal(dict(target_user='target', reason='reason'))
+        modal = applications.AttachmentUploadModal(dict(target_user='target', reason='reason'))
         with patch.object(app.bot, 'wait_for', AsyncMock(side_effect=asyncio.TimeoutError)), \
-                patch.object(app, 'dispatch_anonymous_report', AsyncMock()) as dispatch:
+                patch.object(applications, 'dispatch_anonymous_report', AsyncMock()) as dispatch:
             await modal.on_submit(interaction)
         dispatch.assert_not_awaited()
         self.assertIn('上傳超時', interaction.followup.send.call_args.args[0])
@@ -903,7 +922,7 @@ class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
         for error in (RuntimeError('unexpected'), asyncio.CancelledError()):
             interaction = self.interaction()
             interaction.user.create_dm.return_value = SimpleNamespace(send=AsyncMock())
-            modal = app.AttachmentUploadModal(dict(target_user='target', reason='reason'))
+            modal = applications.AttachmentUploadModal(dict(target_user='target', reason='reason'))
             with patch.object(app.bot, 'wait_for', AsyncMock(side_effect=error)):
                 with self.assertRaises(type(error)):
                     await modal.on_submit(interaction)
@@ -912,10 +931,10 @@ class ApplicationRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_attachment_success_confirmation_dm_failure_is_nonfatal(self):
         interaction = self.interaction()
         interaction.user.create_dm.return_value = SimpleNamespace(send=AsyncMock(side_effect=[None, http_error()]))
-        modal = app.AttachmentUploadModal(dict(target_user='target', reason='reason', additional_context='evidence'))
+        modal = applications.AttachmentUploadModal(dict(target_user='target', reason='reason', additional_context='evidence'))
         modal.note_input._value = 'n' * 1024
         with patch.object(app.bot, 'wait_for', AsyncMock(return_value=SimpleNamespace(attachments=[]))), \
-                patch.object(app, 'get_user_display_name', AsyncMock(return_value='target')):
+                patch.object(applications, 'get_user_display_name', AsyncMock(return_value='target')):
             await modal.on_submit(interaction)
         self.assertTrue(all(len(field.value) <= 1024 for field in self.channel.send.call_args.kwargs['embed'].fields))
 

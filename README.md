@@ -126,6 +126,7 @@
      * **`/schedule view`** - 查詢指定日期的課表（需要日期）
      * **`/schedule edit`** [教師用] - 修改自己的課程
      * **`/schedule cancel`** [教師用] - 取消已排定的課程（只能取消自己的課程）
+   * **課程擁有者：** 以 Discord 使用者 ID 判定，更改暱稱不影響；尚未回填 ID 的舊課程無法以指令修改或取消。同一時段有多堂自己的課，或自己的課與尚未回填的舊課程並存時，Bot 會列出課程編號，須以 `lesson_id` 指定要修改或取消的課程。
 
 4. **規則與指令查詢功能**
    * **指令：** `/rules`
@@ -173,7 +174,7 @@
 
 **現行部署設定：**
 
-本儲存庫不包含建表或 JSON 遷移腳本；部署沿用既有 MariaDB 資料庫，本次修正不需要 schema migration。
+本儲存庫不包含建表或 JSON 遷移腳本；部署沿用既有 MariaDB 資料庫。升級既有部署前，須先套用下方的 schema migration。
 
 1. 在 `.env` 設定 `DB_HOST`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`，以及 `DISCORD_BOT_TOKEN`。
 2. 設定所需頻道／類別 ID：`ADMIN_CHANNEL_ID`、`TUTORING_REQUEST_CHANNEL_ID`、`TUTORING_CATEGORY_ID`、`TUTORING_ARCHIVE_CATEGORY_ID`、`TAG_PREFERENCE_CHANNEL_ID`、`DAILY_SCHEDULE_CHANNEL_ID`、`DISCONNECTION_NOTIFICATION_CHANNEL_ID`。`LOG_CHANNEL_ID` 可省略或設為 `0`。
@@ -181,6 +182,21 @@
    ```bash
    docker compose up -d
    ```
+
+---
+
+## 🔧 Schema migration：課程擁有者 ID
+
+`migrations/001_schedule_teacher_id.sql` 在 `schedule` 資料表新增可為 NULL 的 `teacher_id` 欄位與 `(date, stime)` 索引。`teacher` 欄位仍保留作為顯示名稱。
+
+部署順序：
+
+1. 備份資料庫，並依 migration 檔開頭的查詢確認 `schedule` 還沒有同名的欄位或索引。
+2. 執行 `migrations/001_schedule_teacher_id.sql`（舊版程式在此之後仍可運作）。
+3. 部署新版程式：`docker compose up -d --build`。
+4. 執行 migration 檔內的查詢，列出 `teacher_id` 仍為 NULL 的鎮民，逐一確認 Discord ID 後依範本回填。回填前，這些課程只能查詢，無法修改或取消。
+
+若需回復，先部署舊版程式，再執行 `migrations/001_schedule_teacher_id_rollback.sql`；已記錄的擁有者 ID 會遺失。
 
 ---
 
@@ -221,6 +237,16 @@ Discord API 與資料庫無法共用交易。一般失敗會清理尚未記錄�
 python -m unittest discover -s tests -v
 ```
 
-測試涵蓋重複接單、接單與婉拒並行、重啟後讀回狀態、權限與期限、資料庫回滾、頻道建立失敗、提交回應遺失與私訊被拒收。匯入 `bot` 不需要 `.env`，也不會建立日誌檔、資料庫連線池或登入 Discord；直接執行 `python bot.py` 才會載入並驗證必要設定、配置日誌與啟動。此修正沿用現行 MariaDB schema，無需資料庫遷移。
+離線測試不含真實資料庫。部署前可在測試用 MariaDB 驗證遷移、回復與並行鎖定；腳本只使用自己建立的暫存資料庫，不讀取 `.env`：
+
+```bash
+TEST_DB_HOST=127.0.0.1 TEST_DB_USER=twilight_check python tests/mariadb_check.py
+```
+
+加上 `--schema-file 檔案` 可改用正式環境的 `schedule` 結構測試，內容為 `SHOW CREATE TABLE` 輸出的 `CREATE TABLE` 敘述；含外鍵或引用其他資料表的結構會被拒絕。
+
+測試帳號請限制在 `twilight_check_` 開頭的資料庫，建立帳號與授權的範例見檔案開頭。離開碼 `0` 代表沒有失敗且暫存資料庫已刪除；資料表結構不適用的項目會列為 `skipped` 並附上原因。
+
+測試涵蓋課程擁有權判定、資料庫連線池重試、啟動一次性工作、重複接單、接單與婉拒並行、重啟後讀回狀態、權限與期限、資料庫回滾、頻道建立失敗、提交回應遺失與私訊被拒收。匯入 `bot` 不需要 `.env`，也不會建立日誌檔、資料庫連線池或登入 Discord；直接執行 `python bot.py` 才會載入並驗證必要設定、配置日誌與啟動。輔導相關資料表沿用現行 schema；課表需先套用上述 `teacher_id` migration。
 
 部署前請在測試伺服器與測試資料庫驗證：提交申請只出現一則含按鈕的訊息、兩位鎮民同時接單只保留一個輔導頻道、重啟後舊按鈕仍能操作，以及封存後的閱讀／發言權限。離線測試不代表這些外部整合已驗證。

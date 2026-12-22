@@ -191,7 +191,7 @@
 
 部署順序：
 
-1. 備份資料庫。
+1. 備份資料庫，並依 migration 檔開頭的查詢確認 `schedule` 還沒有同名的欄位或索引。
 2. 執行 `migrations/001_schedule_teacher_id.sql`（舊版程式在此之後仍可運作）。
 3. 部署新版程式：`docker compose up -d --build`。
 4. 執行 migration 檔內的查詢，列出 `teacher_id` 仍為 NULL 的鎮民，逐一確認 Discord ID 後依範本回填。回填前，這些課程只能查詢，無法修改或取消。
@@ -243,7 +243,9 @@ python -m unittest discover -s tests -v
 TEST_DB_HOST=127.0.0.1 TEST_DB_USER=root python tests/mariadb_check.py
 ```
 
-加上 `--schema-file 檔案` 可改用正式環境的 `schedule` 結構測試，內容為 `SHOW CREATE TABLE` 輸出的 `CREATE TABLE` 敘述。
+加上 `--schema-file 檔案` 可改用正式環境的 `schedule` 結構測試，內容為 `SHOW CREATE TABLE` 輸出的 `CREATE TABLE` 敘述；含外鍵或引用其他資料表的結構會被拒絕。
+
+測試帳號請限制在 `twilight_check_` 開頭的資料庫，授權範例見檔案開頭。離開碼 `0` 代表全部通過且暫存資料庫已刪除。
 
 測試涵蓋課程擁有權判定、資料庫連線池重試、啟動一次性工作、重複接單、接單與婉拒並行、重啟後讀回狀態、權限與期限、資料庫回滾、頻道建立失敗、提交回應遺失與私訊被拒收。匯入 `bot` 不需要 `.env`，也不會建立日誌檔、資料庫連線池或登入 Discord；直接執行 `python bot.py` 才會載入並驗證必要設定、配置日誌與啟動。輔導相關資料表沿用現行 schema；課表需先套用上述 `teacher_id` migration。
 

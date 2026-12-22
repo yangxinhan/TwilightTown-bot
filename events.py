@@ -13,7 +13,7 @@ from features import schedule, tag_preference, tutoring
 
 
 OUTAGE_NOTICE_SECONDS = 30
-# 目前斷線的事件，重新連線時觸發；None 代表連線正常。
+# 目前斷線的 Future，重新連線時填入恢復時間；None 代表連線正常。
 _outage = None
 _commands_synced = False
 _startup_announced = False
@@ -57,12 +57,13 @@ async def on_ready():
     bot_logging.logger.info("Logged in as %s", bot.user.name)
     activity = discord.Activity(name="烤羊羊", type=discord.ActivityType.playing, start=datetime.now())
     await bot.change_presence(activity=activity)
+    # 先啟動同步，不等待下方的頻道日誌。
+    if not _commands_synced and not sync_commands.is_running():
+        sync_commands.start()
+
     if not _startup_announced:
         _startup_announced = True
         await bot_logging.send_log(f"✅ Bot 已啟動並就緒。版本：{bot.user.name}", "SUCCESS")
-
-    if not _commands_synced and not sync_commands.is_running():
-        sync_commands.start()
 
     # 在 Bot 首次啟動時發送 Tag 偏好設置消息
     async with _tag_message_lock:
@@ -88,7 +89,8 @@ async def on_ready():
 def _end_outage():
     global _outage
     if _outage is not None:
-        _outage.set()
+        if not _outage.done():  # 等待中的工作被取消時，Future 也會結束。
+            _outage.set_result(datetime.now(timezone.utc))
         _outage = None
 
 
@@ -108,25 +110,24 @@ async def on_disconnect():
     global _outage
     if _outage is not None:
         return  # 每次重連失敗都會再觸發本事件，同一次斷線只處理一次。
-    _outage = reconnected = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + OUTAGE_NOTICE_SECONDS
+    _outage = reconnected = asyncio.get_running_loop().create_future()
     started_at = datetime.now(timezone.utc)
-    await bot_logging.send_log("⚠️ Bot 已斷線", "WARNING")
+    # 頻道日誌可能很慢，不可影響計時與通知。
+    disconnect_log = asyncio.create_task(bot_logging.send_log("⚠️ Bot 已斷線", "WARNING"))
 
-    try:
-        await asyncio.wait_for(reconnected.wait(), max(0, deadline - loop.time()))
-    except asyncio.TimeoutError:
-        pass
-    if reconnected.is_set():
+    await asyncio.wait({reconnected}, timeout=OUTAGE_NOTICE_SECONDS)
+    if reconnected.done():
+        await disconnect_log
         await bot_logging.send_log("✅ Bot 已成功重新連接，無需發送通知", "SUCCESS")
         return
 
-    await bot_logging.send_log("❌ Bot仍未重新連接，發送斷線通知", "ERROR")
+    bot_logging.logger.error("❌ Bot 仍未重新連接，發送斷線通知")
     # 發送訊息到指定頻道
     notification_channel = bot.get_channel(config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
     if not notification_channel:
-        bot_logging.logger.warning("找不到斷線通知頻道 (ID: %s)", config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
+        await disconnect_log
+        await bot_logging.send_log(
+            f"❌ Bot 仍未重新連接，且找不到斷線通知頻道 (ID: {config.DISCONNECTION_NOTIFICATION_CHANNEL_ID})", "ERROR")
         return
     embed = discord.Embed(
         title="🔴 機器人掛掉了",
@@ -137,8 +138,7 @@ async def on_disconnect():
     embed.set_footer(text="如果持續無法連接，請聯絡管理員檢查網路或伺服器")
     if not await _send_outage_notice(notification_channel, embed):
         # 主機本身斷網時送不出去，恢復連線後補發。
-        await reconnected.wait()
-        ended_at = datetime.now(timezone.utc)
+        ended_at = await reconnected
         await _send_outage_notice(notification_channel, discord.Embed(
             title="🟠 機器人曾經斷線",
             description=f"機器人於 {discord.utils.format_dt(started_at)} 至 {discord.utils.format_dt(ended_at)} 斷線，"

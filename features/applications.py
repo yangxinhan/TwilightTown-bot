@@ -327,7 +327,7 @@ class AttachmentUploadModal(ui.Modal):
             else:
                 additional_context = f"附件說明：{self.note_input.value}"
 
-        await dispatch_anonymous_report(
+        delivered = await dispatch_anonymous_report(
             interaction=interaction,
             target_user=self.report_data["target_user"],
             reason=self.report_data["reason"],
@@ -336,7 +336,10 @@ class AttachmentUploadModal(ui.Modal):
         )
 
         try:
-            await dm_channel.send("✅ 您的檢舉已送出，感謝您的回報！")
+            if delivered:
+                await dm_channel.send("✅ 您的檢舉已送出，感謝您的回報！")
+            else:
+                await dm_channel.send("❌ 您的檢舉未送出，原因請見伺服器中的回覆訊息。")
         except discord.HTTPException:
             bot_logging.logger.warning("無法發送檢舉提交私訊確認", exc_info=True)
 
@@ -454,17 +457,17 @@ async def dispatch_anonymous_report(
     reason: str,
     additional_context: Optional[str] = None,
     attachments: Optional[List[discord.Attachment]] = None
-) -> None:
-    """將匿名檢舉送至管理員頻道，並處理附件下載。"""
+) -> bool:
+    """將匿名檢舉送至管理員頻道，並處理附件下載。回傳是否已送達。"""
     admin_channel_id = config.ADMIN_CHANNEL_ID
     if not admin_channel_id:
         await interaction.followup.send("錯誤：未設定管理員頻道ID，請聯絡管理員。", ephemeral=True)
-        return
+        return False
 
     admin_channel = bot.get_channel(int(admin_channel_id))
     if not admin_channel:
         await interaction.followup.send("錯誤：找不到管理員頻道，請聯絡管理員。", ephemeral=True)
-        return
+        return False
 
     # 嘗試將檢舉對象轉換為用戶名稱
     target_user_display = await get_user_display_name(bot, target_user)
@@ -494,7 +497,7 @@ async def dispatch_anonymous_report(
                 f"無法取得附件 `{attachment.filename}`，請稍後重試或改以其他方式提供。\n錯誤：{fetch_error}",
                 ephemeral=True
             )
-            return
+            return False
 
     send_kwargs = {"embed": embed}
     if files_to_forward:
@@ -505,6 +508,7 @@ async def dispatch_anonymous_report(
     # 日誌不記錄對象，也不記錄誰開啟 /apply，避免由時間推測檢舉人。
     log_msg = f"⚠️ 收到一則匿名檢舉，附件數量：{len(files_to_forward)}"
     await bot_logging.send_log(log_msg, "WARNING")
+    return True
 
 
 # 2. 匿名檢舉指令

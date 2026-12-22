@@ -10,6 +10,12 @@
 -- 假設（儲存庫內沒有建表腳本，請先以 SHOW CREATE TABLE `schedule`; 確認）：
 --   資料表 `schedule` 已有 id（主鍵）、date、stime、etime、title、description、teacher，
 --   且使用支援交易的 InnoDB。
+--
+-- 首次執行前的檢查
+--   以下查詢應沒有結果；若已有同名欄位或索引，請先停止並確認用途，
+--   否則遷移會沿用它，回復時也會將它刪除：
+--     SHOW COLUMNS FROM `schedule` LIKE 'teacher_id';
+--     SHOW INDEX FROM `schedule` WHERE Key_name = 'idx_schedule_date_stime';
 
 ALTER TABLE `schedule`
     ADD COLUMN IF NOT EXISTS `teacher_id` BIGINT UNSIGNED NULL,
@@ -24,7 +30,7 @@ GROUP BY `teacher`
 ORDER BY `teacher`;
 
 -- 回填範本：請逐一向鎮民確認 Discord ID 後再執行。
--- 暱稱可能重複或改過，執行前先確認同名課程都屬於同一人。
+-- 暱稱可能重複或改過，執行前先確認同名課程都屬於同一人；否則改以 `id` 逐筆回填。
 -- UPDATE `schedule`
 -- SET `teacher_id` = <DISCORD_USER_ID>
 -- WHERE `teacher_id` IS NULL AND `teacher` = '<TEACHER_NAME>';

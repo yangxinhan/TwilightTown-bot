@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -60,6 +61,39 @@ class OutageTests(unittest.IsolatedAsyncioTestCase):
         bot_logging.send_log.side_effect = reconnect_while_logging
         await events.on_disconnect()
         self.channel.send.assert_not_awaited()
+
+    async def test_slow_log_send_neither_hides_nor_delays_the_notice(self):
+        release = asyncio.Event()
+
+        async def slow_log(*args):
+            await release.wait()
+
+        bot_logging.send_log.side_effect = slow_log
+        waiting = asyncio.create_task(events.on_disconnect())
+        await asyncio.sleep(0.1)
+        self.channel.send.assert_awaited_once()
+        await events.on_resumed()
+        release.set()
+        await asyncio.wait_for(waiting, 1)
+        self.channel.send.assert_awaited_once()
+
+    async def test_late_notice_shows_when_the_connection_returned(self):
+        async def slow_failure_log(message, level='INFO'):
+            if '無法發送斷線訊息' in message:
+                await events.on_resumed()
+                self.resumed_at = datetime.now(timezone.utc)
+                await asyncio.sleep(1.1)
+
+        bot_logging.send_log.side_effect = slow_failure_log
+        self.channel.send.side_effect = [http_error(), None]
+        await asyncio.wait_for(events.on_disconnect(), 3)
+        shown = self.channel.send.call_args.kwargs['embed'].timestamp
+        self.assertLess(abs((shown - self.resumed_at).total_seconds()), 0.5)
+
+    async def test_missing_notice_channel_is_logged(self):
+        app.bot.get_channel.return_value = None
+        await asyncio.wait_for(events.on_disconnect(), 1)
+        self.assertEqual(bot_logging.send_log.call_args.args[1], 'ERROR')
 
     async def test_notice_blocked_by_outage_is_sent_after_reconnect(self):
         self.channel.send.side_effect = [http_error(), None]
@@ -135,6 +169,24 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(private, self.logged())
         self.assertNotIn('30', str(self.channel.send.call_args.kwargs['embed'].to_dict()['fields']))
 
+    async def test_undelivered_report_is_not_confirmed(self):
+        attachment = SimpleNamespace(filename='a.png', to_file=AsyncMock(side_effect=http_error()))
+        for case in ('attachment', 'no channel', 'delivered'):
+            with self.subTest(case=case):
+                dm = SimpleNamespace(send=AsyncMock())
+                self.interaction.user.create_dm = AsyncMock(return_value=dm)
+                self.channel.send.reset_mock()
+                app.bot.get_channel.return_value = None if case == 'no channel' else self.channel
+                attachment.to_file.side_effect = http_error() if case == 'attachment' else None
+                modal = applications.AttachmentUploadModal(dict(target_user='target', reason='reason'))
+                message = SimpleNamespace(attachments=[attachment])
+                with patch.object(app.bot, 'wait_for', AsyncMock(return_value=message)):
+                    await modal.on_submit(self.interaction)
+                delivered = case == 'delivered'
+                self.assertEqual(self.channel.send.await_count, int(delivered))
+                self.assertEqual('檢舉已送出' in dm.send.call_args.args[0], delivered)
+                self.assertEqual('未送出' in dm.send.call_args.args[0], not delivered)
+
     async def test_identity_and_permission_requests_show_real_submitter(self):
         for app_type in ('identity_change', 'permission_change'):
             for typed, mismatch in (('30', False), ('99', True)):
@@ -193,6 +245,10 @@ class AnswerFirstTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.order[0], 'answer')
                 self.assertEqual(self.order.count('answer'), 1)
                 self.assertIn('log', self.order)
+
+    async def test_tag_setup_publishes_and_answers_before_logging(self):
+        await tag_preference.setup_tag_preference.callback(self.interaction)
+        self.assertEqual(self.order, ['answer', 'publish', 'followup', 'log'])
 
     async def test_tag_setup_missing_channel_answers_once(self):
         app.bot.get_channel.return_value = None

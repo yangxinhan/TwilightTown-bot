@@ -106,7 +106,7 @@ async def report_schedule_db_error(interaction, action, error, *, connect_action
 def schedule_refusal(status, verb, date, stime, lessons=None):
     """修改／取消被拒絕時的回覆。"""
     if status == schedule_results.AMBIGUOUS:
-        choices = "\n".join(f"• {lesson['title']}（結束時間 {format_lesson_time(lesson['etime'])}）" for lesson in lessons)
+        choices = "\n".join(f"• 「{lesson['title']}」（結束時間 {format_lesson_time(lesson['etime'])}）" for lesson in lessons)
         return (f"❌ 在 {date} {stime} 有多堂課程，尚未{verb}任何課程。"
                 f"請加上 `title`（標題也相同時再加 `etime`）指定其中一堂：\n{choices}")[:2000]
     if status == schedule_results.NOT_OWNER:
@@ -114,6 +114,11 @@ def schedule_refusal(status, verb, date, stime, lessons=None):
     if status == schedule_results.OWNER_MISSING:
         return f"❌ 此時段有尚未登記擁有者 ID 的舊課程，請聯絡管理員回填後再{verb}。"
     return f"❌ 在 {date} {stime} 沒有找到課程。"
+
+
+def copies_note(lessons):
+    """內容相同的課程會一併處理，回覆時說明筆數。"""
+    return f"（相同課程共 {len(lessons)} 筆）" if len(lessons) > 1 else ""
 
 
 # 課表指令群組
@@ -282,10 +287,10 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
     change_summary = "\n".join(changes) if changes else "沒有進行任何修改"
 
     await interaction.followup.send(
-        f"✅ 課程 **{course['title']}** 已成功修改。\n\n修改內容：\n{change_summary}",
+        f"✅ 課程 **{course['title']}** 已成功修改{copies_note(lessons)}。\n\n修改內容：\n{change_summary}",
         ephemeral=True
     )
-    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 修改了課程 (ID: {course['id']})：\n{change_summary}"
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 修改了課程 (ID: {', '.join(str(lesson['id']) for lesson in lessons)})：\n{change_summary}"
     await bot_logging.send_log(log_msg, "SUCCESS")
 
 
@@ -330,10 +335,10 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str,
     course = lessons[0]
 
     await interaction.followup.send(
-        f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消。",
+        f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消{copies_note(lessons)}。",
         ephemeral=True
     )
-    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 取消了課程：{date} {time} - {course['title']}"
+    log_msg = f"✅ {interaction.user.display_name} (ID: {interaction.user.id}) 取消了課程：{date} {time} - {course['title']}{copies_note(lessons)}"
     await bot_logging.send_log(log_msg, "SUCCESS")
 
 bot.tree.add_command(schedule_group)

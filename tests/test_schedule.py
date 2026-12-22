@@ -1,10 +1,16 @@
 """Offline schedule, pool and startup tests. SQLite stands in for MariaDB."""
 
 import asyncio
+import io
+import os
 import sqlite3
+import sys
+import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -16,6 +22,7 @@ from test_tutoring import app, http_error, member
 import bot_logging
 import database
 import events
+import mariadb_check
 import schedule_store
 from features import schedule, tutoring
 from schedule_store import ScheduleStore
@@ -29,7 +36,11 @@ class SqliteCursor:
     def execute(self, query, params=()):
         if self.database.fail_on and query.lstrip().startswith(self.database.fail_on):
             raise Error('private DB details')
-        self.cursor.execute(query.replace('%s', '?').replace('FOR UPDATE', ''), params)
+        self.database.statements.append(query)
+        if query.startswith('SET TRANSACTION'):
+            return  # MariaDB only.
+        # SQLite spells the NULL-safe comparison differently.
+        self.cursor.execute(query.replace('%s', '?').replace('<=>', 'IS').replace('FOR UPDATE', ''), params)
 
     def fetchone(self):
         row = self.cursor.fetchone()
@@ -62,6 +73,7 @@ class SqliteDatabase:
         self.commit_errors = []
         self.commits = self.rollbacks = self.closes = 0
         self.threads = []
+        self.statements = []
 
     def cursor(self, **kwargs):
         self.threads.append(threading.get_ident())
@@ -280,8 +292,58 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.cancel(self.interaction())
         self.assertEqual(self.database.rows(), [])
 
+    async def test_lessons_without_end_time_conflict_when_moved_together(self):
+        self.database.insert(etime=None)
+        self.database.insert(stime='12:00', etime=None)
+        interaction = self.interaction()
+        await self.edit(interaction, new_stime='12:00')
+        self.assertIn('衝突', self.reply(interaction))
+        self.assertEqual([r['stime'] for r in self.database.rows()], ['10:00', '12:00'])
+
+    async def test_titles_differing_in_spaces_are_separate_lessons(self):
+        self.database.insert()
+        self.database.insert(title=' Python')
+        before = self.database.rows()
+        for action in (self.edit, self.cancel):
+            interaction = self.interaction()
+            await action(interaction)
+            self.assertIn('多堂', self.reply(interaction))
+        self.assertEqual(self.database.rows(), before)
+        await self.edit(self.interaction(), title='Python', new_description='changed')
+        self.assertEqual([r['description'] for r in self.database.rows()], ['changed', 'lesson'])
+        await self.cancel(self.interaction(), title='Python')
+        self.assertEqual([r['title'] for r in self.database.rows()], [' Python'])
+        # Spaces the user cannot see do not prevent choosing the only match.
+        await self.cancel(self.interaction(), title='Python')
+        self.assertEqual(self.database.rows(), [])
+
+    async def test_end_times_differing_in_seconds_are_separate_lessons(self):
+        self.database.insert(etime='11:00:30')
+        self.database.insert(etime='11:00:00')
+        interaction = self.interaction()
+        await self.cancel(interaction)
+        self.assertIn('多堂', self.reply(interaction))
+        await self.cancel(self.interaction(), etime='11:00')
+        self.assertEqual([r['etime'] for r in self.database.rows()], ['11:00:30'])
+        await self.cancel(self.interaction(), etime='11:00')
+        self.assertEqual(self.database.rows(), [])
+
+    async def test_reply_counts_identical_lessons(self):
+        self.database.insert()
+        self.database.insert()
+        for action in (lambda i: self.edit(i, new_description='changed'), self.cancel):
+            interaction = self.interaction()
+            await action(interaction)
+            self.assertIn('2 筆', self.reply(interaction))
+
+    async def test_writes_do_not_depend_on_server_isolation_level(self):
+        for action in (self.add, self.edit, self.cancel):
+            self.database.statements.clear()
+            await action(self.interaction())
+            self.assertEqual(self.database.statements[0], 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+
     def test_end_time_matches_timedelta_columns(self):
-        self.assertEqual(schedule_store._minutes(timedelta(hours=9, minutes=5)), schedule_store._minutes('09:05'))
+        self.assertEqual(schedule_store._seconds(timedelta(hours=9, minutes=5)), schedule_store._seconds('09:05'))
 
     async def test_write_failure_rolls_back_with_generic_reply(self):
         self.database.insert()
@@ -400,6 +462,58 @@ class LessonEmbedTests(unittest.TestCase):
         self.assertEqual([embed.description for embed in self.build([])], ['無'])
 
 
+class MariadbCheckTests(unittest.TestCase):
+    """Safeguards of the script that runs against a real server."""
+
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'schema.sql'
+            path.write_text(text, encoding='utf-8')
+            return mariadb_check.read_schema(path)
+
+    def test_schema_file_accepts_show_create_table_output(self):
+        for text in (mariadb_check.ASSUMED_SCHEMA,
+                     "CREATE TABLE `schedule` (\n  `id` int(11) NOT NULL AUTO_INCREMENT,\n"
+                     "  `fee` decimal(5,2) DEFAULT 0.50 COMMENT 'see a.b; it\'\'s -- fine',\n"
+                     "  `references` text DEFAULT NULL,\n  PRIMARY KEY (`id`)\n"
+                     ") ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.read(text), text.strip().rstrip(';'))
+
+    def test_schema_file_cannot_reach_other_objects(self):
+        table = 'CREATE TABLE `schedule` (`id` INT)'
+        for text in (f'{table}; DROP DATABASE x', 'CREATE TABLE other (id INT)', 'CREATE TABLE `x`.`schedule` (id INT)',
+                     f'{table} AS SELECT * FROM t', f'{table} SELECT 1', 'CREATE TABLE schedule (LIKE t)',
+                     'CREATE TABLE schedule (id INT, FOREIGN KEY (id) REFERENCES t (id))',
+                     'CREATE TABLE schedule (id INT DEFAULT NEXTVAL(`x`.`seq`))',
+                     f'{table} ENGINE=MERGE UNION=(t) INSERT_METHOD=LAST', f"{table} ENGINE=CONNECT",
+                     f"{table} DATA DIRECTORY='/tmp'", f"{table} ENGINE=FEDERATED CONNECTION='mysql://h/x/t'",
+                     f'{table} /*!50100 AS SELECT 1 */', f'{table} -- note'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.read(text)
+
+    def run_main(self, *, cleanup_error=None, passed=True):
+        def query(statement, params=()):
+            if statement.startswith('SELECT VERSION'):
+                return [{'version': '11.4-MariaDB'}]
+            if statement.startswith('DROP DATABASE') and cleanup_error:
+                raise cleanup_error
+            return []
+
+        with patch.object(sys, 'argv', ['mariadb_check.py']), patch.object(mariadb_check, 'settings', {}), \
+                patch.dict(os.environ, TEST_DB_HOST='db.invalid', TEST_DB_USER='u', TEST_DB_PASSWORD=''), \
+                patch.object(mariadb_check, 'query', query), \
+                patch.object(mariadb_check.unittest, 'TextTestRunner') as runner, \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            runner.return_value.run.return_value.wasSuccessful.return_value = passed
+            return mariadb_check.main()
+
+    def test_exit_code_reports_failed_checks_and_failed_cleanup(self):
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.run_main(passed=False), 1)
+        self.assertEqual(self.run_main(cleanup_error=Error('denied')), 1)
+
+
 class PoolRetryTests(unittest.TestCase):
     def setUp(self):
         self.clock = [1000.0]
@@ -499,6 +613,21 @@ class StartupOnceTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(events.sync_commands.get_task(), 1)
             await events.on_ready()
         self.sync.assert_awaited_once()
+
+    async def test_slow_startup_log_does_not_delay_sync(self):
+        release = asyncio.Event()
+
+        async def slow_log(*args):
+            await release.wait()
+
+        bot_logging.send_log.side_effect = slow_log
+        with patch.object(events, '_commands_synced', False):
+            ready = asyncio.create_task(events.on_ready())
+            await asyncio.sleep(0.05)
+            self.sync.assert_awaited_once()
+            release.set()
+            await asyncio.wait_for(ready, 1)
+            await asyncio.wait_for(events.sync_commands.get_task(), 1)
 
     async def test_tag_message_is_checked_once(self):
         await events.on_ready()

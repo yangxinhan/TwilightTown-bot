@@ -1,7 +1,9 @@
 """在真實 MariaDB 上驗證課表遷移、鎖定與回復 SQL。
 
 腳本建立隨機名稱的暫存資料庫，結束時只刪除該資料庫；不讀取 .env，也不使用 DB_* 設定。
-帳號需要能建立與刪除 twilight_check_ 開頭的資料庫。建議使用測試主機，不要使用正式主機。
+請使用測試主機，不要使用正式主機。帳號只需要 twilight_check_ 開頭資料庫的權限，建議以專用帳號限制範圍：
+
+    GRANT ALL ON `twilight\\_check\\_%`.* TO 'twilight_check'@'localhost';
 
     TEST_DB_HOST=127.0.0.1 TEST_DB_USER=root python tests/mariadb_check.py
 
@@ -9,7 +11,7 @@
 選用參數：--schema-file 檔案，內容為正式環境 SHOW CREATE TABLE `schedule` 的 CREATE TABLE 敘述，
 用來以實際結構測試；省略時使用由程式碼推斷的結構。
 
-離開碼：0 全部通過、1 有測試失敗、2 無法開始測試。
+離開碼：0 全部通過、1 有測試失敗或暫存資料庫未刪除、2 無法開始測試。
 檔名不是 test_ 開頭，離線測試不會執行本檔。
 """
 
@@ -52,6 +54,12 @@ ASSUMED_SCHEMA = """CREATE TABLE `schedule` (
     `teacher` VARCHAR(255) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"""
 
+QUOTED = re.compile(r"""'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`""", re.DOTALL)
+# 多個敘述、註解、指向其他物件的名稱，以及會讀寫其他資料表或檔案的語法。
+FORBIDDEN_DDL = re.compile(
+    r';|/\*|--|#|\.\s*[a-z_]|\(\s*LIKE\b'
+    r'|\b(?:SELECT|REFERENCES|UNION|CONNECTION|DIRECTORY|NEXTVAL|LASTVAL|SETVAL|NEXT|PREVIOUS)\b', re.IGNORECASE)
+
 settings = {}
 schema = ASSUMED_SCHEMA
 
@@ -61,6 +69,15 @@ def connect():
     cursor = connection.cursor()
     # 鎖定出錯時及早失敗，不等待預設的 50 秒。
     cursor.execute('SET SESSION innodb_lock_wait_timeout = 10')
+    cursor.close()
+    return connection
+
+
+def connect_read_committed():
+    """模擬預設隔離層級為 READ COMMITTED 的伺服器。"""
+    connection = connect()
+    cursor = connection.cursor()
+    cursor.execute('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED')
     cursor.close()
     return connection
 
@@ -89,10 +106,18 @@ def run_file(path):
 
 
 def read_schema(path):
-    """只接受單一 CREATE TABLE schedule，避免檔案內容影響其他資料庫。"""
+    """只接受單一且不涉及其他資料表、資料庫或檔案的 CREATE TABLE schedule。"""
     text = Path(path).read_text(encoding='utf-8').strip().rstrip(';').strip()
-    if ';' in text or not re.match(r'CREATE\s+TABLE\s+`?schedule`?\s*\(', text, re.IGNORECASE):
+    if not re.match(r'CREATE\s+TABLE\s+`?schedule`?\s*\(', text, re.IGNORECASE):
         raise ValueError('--schema-file 只能包含一個 CREATE TABLE `schedule` (...) 敘述')
+    # 先遮蔽字串與識別名稱，避免註解文字或欄位名稱造成誤判。
+    code = QUOTED.sub(lambda match: 'name' if match[0][0] == '`' else "''", text)
+    found = FORBIDDEN_DDL.search(code)
+    if found:
+        raise ValueError(f'--schema-file 含有不支援的內容：{found[0].strip()}')
+    engine = re.search(r'\bENGINE\s*=?\s*(\w+)', code, re.IGNORECASE)
+    if engine and engine[1].lower() not in ('innodb', 'myisam', 'aria'):
+        raise ValueError(f'--schema-file 的儲存引擎不支援：{engine[1]}')
     return text
 
 
@@ -114,8 +139,8 @@ def lessons():
 class PausingStore(ScheduleStore):
     """每個執行緒第一次鎖定讀取後互相等待，穩定重現兩筆交易交錯。"""
 
-    def __init__(self, parties):
-        super().__init__(connect)
+    def __init__(self, parties, connection_factory=connect):
+        super().__init__(connection_factory)
         self.barrier = threading.Barrier(parties)
         self.paused = threading.local()
         self.errors = []
@@ -250,6 +275,21 @@ class StoreChecks(CheckCase):
         self.assertEqual([row['etime'] for row in lessons()], [timedelta(hours=11)])
 
 
+    def test_similar_lessons_are_not_merged(self):
+        self.add(title='Python')
+        self.add(title=' Python')
+        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER)[0], results.AMBIGUOUS)
+        self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, title='Python')[0], results.OK)
+        self.assertEqual([row['title'] for row in lessons()], [' Python'])
+
+    def test_lessons_without_end_time_conflict(self):
+        insert_legacy(etime=None)
+        insert_legacy(stime='12:00', etime=None)
+        query('UPDATE schedule SET teacher_id = %s', (OWNER,))
+        self.assertEqual(self.store.edit_lesson(DATE, '10:00', OWNER, new_stime='12:00')[0], results.CONFLICT)
+        self.assertEqual([row['stime'] for row in lessons()], [timedelta(hours=10), timedelta(hours=12)])
+
+
 class ConcurrencyChecks(CheckCase):
     def test_deadlocked_adds_are_retried(self):
         store = PausingStore(2)
@@ -257,10 +297,8 @@ class ConcurrencyChecks(CheckCase):
                            lambda: self.add(store, stime='12:00', etime='13:00', title='B', owner=OTHER))
         self.assertEqual(outcome, [results.OK, results.OK])
         self.assertEqual(sorted(row['title'] for row in lessons()), ['A', 'B'])
-        isolation = query('SELECT @@tx_isolation AS level')[0]['level']
-        if isolation == 'REPEATABLE-READ':
-            # 沒有死結代表這項測試未涵蓋重試，不能視為通過。
-            self.assertIn(errorcode.ER_LOCK_DEADLOCK, store.errors)
+        # 沒有死結代表這項測試未涵蓋重試，不能視為通過。
+        self.assertIn(errorcode.ER_LOCK_DEADLOCK, store.errors)
 
     def test_repeated_simultaneous_adds(self):
         for number in range(20):
@@ -272,10 +310,13 @@ class ConcurrencyChecks(CheckCase):
         self.assertEqual(len(lessons()), 40)
 
     def test_same_lesson_added_twice_at_once(self):
-        store = PausingStore(2)
-        outcome = together(lambda: self.add(store), lambda: self.add(store))
-        self.assertEqual(sorted(map(str, outcome)), [results.DUPLICATE, results.OK])
-        self.assertEqual(len(lessons()), 1)
+        for factory in (connect, connect_read_committed):
+            with self.subTest(connection=factory.__name__):
+                query('TRUNCATE TABLE `schedule`')
+                store = PausingStore(2, factory)
+                outcome = together(lambda: self.add(store), lambda: self.add(store))
+                self.assertEqual(sorted(map(str, outcome)), [results.DUPLICATE, results.OK])
+                self.assertEqual(len(lessons()), 1)
 
     def test_same_lesson_cancelled_twice_at_once(self):
         self.add()
@@ -330,6 +371,7 @@ def main():
             query(f'DROP DATABASE `{database}`')
             print(f'已刪除暫存資料庫 {database}')
         except Error as error:
+            passed = False
             print(f'請手動刪除暫存資料庫 {database}：{error}', file=sys.stderr)
     return 0 if passed else 1
 

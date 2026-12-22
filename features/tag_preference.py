@@ -123,7 +123,8 @@ async def setup_tag_preference(interaction: discord.Interaction):
         return
 
     await interaction.response.defer(ephemeral=True, thinking=True)
-    await bot_logging.send_log(f"⚙️ 管理員 {interaction.user.name} (ID: {interaction.user.id}) 開始設置 Tag 偏好", "INFO")
+    # 只寫本機日誌；頻道日誌於回覆結果後發送，不延後設置。
+    bot_logging.logger.info("管理員 %s (ID: %s) 開始設置 Tag 偏好", interaction.user.name, interaction.user.id)
     # 取得目標頻道
     target_channel = bot.get_channel(config.TAG_PREFERENCE_CHANNEL_ID)
     if not target_channel:

@@ -9,7 +9,6 @@ from client import bot
 # 3. 指令使用指南
 @bot.tree.command(name="rules", description="顯示微光鎮所有指令的使用方式")
 async def rules(interaction: discord.Interaction):
-    await bot_logging.send_log(f"📝 使用者 {interaction.user.name} (ID: {interaction.user.id}) 查詢了使用指南", "INFO")
     embed = discord.Embed(
         title="微光鎮指令使用指南",
         description="以下是本伺服器提供的所有指令及其使用方式。",
@@ -84,3 +83,4 @@ async def rules(interaction: discord.Interaction):
     embed.set_footer(text="微光鎮感謝您的合作 | 如有問題請聯絡管理員")
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
+    await bot_logging.send_log(f"📝 使用者 {interaction.user.name} (ID: {interaction.user.id}) 查詢了使用指南", "INFO")

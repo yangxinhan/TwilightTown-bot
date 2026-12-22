@@ -501,10 +501,10 @@ async def dispatch_anonymous_report(
 @bot.tree.command(name="apply", description="📨 微光鎮｜站務申請與回報系統")
 async def official_application(interaction: discord.Interaction):
     """開啟站務申請系統，允許使用者選擇申請類型"""
-    await bot_logging.send_log(f"📝 使用者 {interaction.user.name} (ID: {interaction.user.id}) 開啟了站務申請系統", "INFO")
     await interaction.response.send_message(
         "👋 歡迎使用微光鎮站務申請與回報系統\n\n"
         "請選擇您的申請類型：",
         view=ApplicationTypeView(),
         ephemeral=True
     )
+    await bot_logging.send_log(f"📝 使用者 {interaction.user.name} (ID: {interaction.user.id}) 開啟了站務申請系統", "INFO")

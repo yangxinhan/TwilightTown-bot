@@ -11,10 +11,9 @@ from client import bot
 from features import schedule, tag_preference, tutoring
 
 
-# 追蹤斷線狀態的全局變數
-bot.disconnection_notified = False
-
-
+OUTAGE_NOTICE_SECONDS = 30
+# 目前斷線的事件，重新連線時觸發；None 代表連線正常。
+_outage = None
 _startup_announced = False
 _tag_message_ready = False
 _tag_message_lock = asyncio.Lock()
@@ -67,35 +66,55 @@ async def on_ready():
         await bot_logging.send_log("✅ 後台任務「每日課表傳送」已啟動", "SUCCESS")
 
 
+def _end_outage():
+    global _outage
+    if _outage is not None:
+        _outage.set()
+        _outage = None
+
+
+@bot.event
+async def on_connect():
+    _end_outage()
+
+
+@bot.event
+async def on_resumed():
+    _end_outage()
+
+
 @bot.event
 async def on_disconnect():
-    """Bot 斷線時發送訊息到聊天室（避免誤報）"""
+    """持續斷線時發送一次通知。bot.is_ready() 在斷線後仍為 True，不能用來判斷。"""
+    global _outage
+    if _outage is not None:
+        return  # 每次重連失敗都會再觸發本事件，同一次斷線只處理一次。
+    _outage = reconnected = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + OUTAGE_NOTICE_SECONDS
     await bot_logging.send_log("⚠️ Bot 已斷線", "WARNING")
-    bot_logging.logger.info("30 秒後檢查是否真的持續斷線")
-    bot.disconnection_notified = False
 
-    # 等待 30 秒，檢查是否能重新連接
-    await asyncio.sleep(30)
-
-    # 如果30秒後仍未重新連接且未發送過通知
-    if not bot.is_ready() and not bot.disconnection_notified:
-        await bot_logging.send_log("❌ Bot仍未重新連接，發送斷線通知", "ERROR")
-        bot.disconnection_notified = True
-        try:
-            # 發送訊息到指定頻道
-            notification_channel = bot.get_channel(config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
-            if notification_channel:
-                embed = discord.Embed(
-                    title="🔴 機器人掛掉了",
-                    description="機器人已持續斷線超過 30 秒，請檢查伺服器狀態。",
-                    color=discord.Color.red(),
-                    timestamp=datetime.now(timezone.utc)
-                )
-                embed.set_footer(text="如果持續無法連接，請聯絡管理員檢查網路或伺服器")
-                await notification_channel.send(embed=embed)
-                await bot_logging.send_log(f"✅ 斷線通知已發送到 {notification_channel.name}", "SUCCESS")
-        except Exception as e:
-            error_msg = f"❌ 無法發送斷線訊息: {e}"
-            await bot_logging.send_log(error_msg, "ERROR")
-    else:
+    try:
+        await asyncio.wait_for(reconnected.wait(), max(0, deadline - loop.time()))
+    except asyncio.TimeoutError:
+        pass
+    if reconnected.is_set():
         await bot_logging.send_log("✅ Bot 已成功重新連接，無需發送通知", "SUCCESS")
+        return
+
+    await bot_logging.send_log("❌ Bot仍未重新連接，發送斷線通知", "ERROR")
+    try:
+        # 發送訊息到指定頻道
+        notification_channel = bot.get_channel(config.DISCONNECTION_NOTIFICATION_CHANNEL_ID)
+        if notification_channel:
+            embed = discord.Embed(
+                title="🔴 機器人掛掉了",
+                description="機器人已持續斷線超過 30 秒，請檢查伺服器狀態。",
+                color=discord.Color.red(),
+                timestamp=datetime.now(timezone.utc)
+            )
+            embed.set_footer(text="如果持續無法連接，請聯絡管理員檢查網路或伺服器")
+            await notification_channel.send(embed=embed)
+            await bot_logging.send_log(f"✅ 斷線通知已發送到 {notification_channel.name}", "SUCCESS")
+    except Exception as e:
+        await bot_logging.send_log(f"❌ 無法發送斷線訊息: {e}", "ERROR")

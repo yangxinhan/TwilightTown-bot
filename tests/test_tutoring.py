@@ -716,8 +716,8 @@ class CommandRegressionTests(unittest.IsolatedAsyncioTestCase):
         channel = SimpleNamespace(send=AsyncMock(side_effect=Error('private DB details')))
         with patch.object(app.bot, 'get_channel', return_value=channel):
             await tag_preference.setup_tag_preference.callback(interaction)
-        self.assertNotIn('private DB details', interaction.response.send_message.call_args.args[0])
-        self.assertIn('稍後重試', interaction.response.send_message.call_args.args[0])
+        self.assertNotIn('private DB details', interaction.followup.send.call_args.args[0])
+        self.assertIn('稍後重試', interaction.followup.send.call_args.args[0])
 
     async def test_tag_preferences_execute_off_thread_and_release_before_reply(self):
         main_thread = threading.get_ident()

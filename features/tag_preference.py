@@ -122,32 +122,34 @@ async def setup_tag_preference(interaction: discord.Interaction):
         await bot_logging.send_log(f"❌ 非管理員 {interaction.user.name} (ID: {interaction.user.id}) 試圖執行管理員指令", "WARNING")
         return
 
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    await bot_logging.send_log(f"⚙️ 管理員 {interaction.user.name} (ID: {interaction.user.id}) 開始設置 Tag 偏好", "INFO")
+    # 取得目標頻道
+    target_channel = bot.get_channel(config.TAG_PREFERENCE_CHANNEL_ID)
+    if not target_channel:
+        await interaction.followup.send(
+            f"❌ 找不到 ID 為 {config.TAG_PREFERENCE_CHANNEL_ID} 的頻道。請檢查 TAG_PREFERENCE_CHANNEL_ID 設定。",
+            ephemeral=True
+        )
+        await bot_logging.send_log(f"❌ 找不到 Tag 偏好頻道 (ID: {config.TAG_PREFERENCE_CHANNEL_ID})", "ERROR")
+        return
+
+    # 發送消息和按鈕
     try:
-        await bot_logging.send_log(f"⚙️ 管理員 {interaction.user.name} (ID: {interaction.user.id}) 開始設置 Tag 偏好", "INFO")
-        # 取得目標頻道
-        target_channel = bot.get_channel(config.TAG_PREFERENCE_CHANNEL_ID)
-        if not target_channel:
-            await interaction.response.send_message(
-                f"❌ 找不到 ID 為 {config.TAG_PREFERENCE_CHANNEL_ID} 的頻道。請檢查 TAG_PREFERENCE_CHANNEL_ID 設定。",
-                ephemeral=True
-            )
-            await bot_logging.send_log(f"❌ 找不到 Tag 偏好頻道 (ID: {config.TAG_PREFERENCE_CHANNEL_ID})", "ERROR")
-            return
-
-        # 發送消息和按鈕
         await target_channel.send(embed=build_tag_preference_embed(), view=TagPreferenceView())
+    except Exception as e:
+        bot_logging.logger.exception("放置 Tag 偏好設置消息失敗")
+        await interaction.followup.send("❌ 操作失敗，請稍後重試或聯絡管理員。", ephemeral=True)
+        await bot_logging.send_log(f"❌ 放置 Tag 偏好設置消息失敗: {e}", "ERROR")
+        return
 
-        await interaction.response.send_message(
+    try:
+        await interaction.followup.send(
             f"✅ Tag 偏好設置消息已成功放置在 {target_channel.mention}。",
             ephemeral=True
         )
-        log_msg = f"✅ 管理員 {interaction.user.name} (ID: {interaction.user.id}) 在頻道 {target_channel.name} 放置了 Tag 偏好設置消息。"
-        await bot_logging.send_log(log_msg, "SUCCESS")
-
-    except Exception as e:
-        error_msg = f"❌ 放置 Tag 偏好設置消息失敗: {e}"
-        await bot_logging.send_log(error_msg, "ERROR")
-        await interaction.response.send_message(
-            "❌ 操作失敗，請稍後重試或聯絡管理員。",
-            ephemeral=True
-        )
+    except discord.HTTPException:
+        # 消息已放置，回覆失敗不代表設置失敗。
+        bot_logging.logger.warning("無法回覆 Tag 偏好設置結果", exc_info=True)
+    log_msg = f"✅ 管理員 {interaction.user.name} (ID: {interaction.user.id}) 在頻道 {target_channel.name} 放置了 Tag 偏好設置消息。"
+    await bot_logging.send_log(log_msg, "SUCCESS")

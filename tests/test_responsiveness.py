@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
+
 from test_tutoring import app, http_error, member
 
 import bot_logging
@@ -223,6 +225,47 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
                     fields = {f.name: f.value for f in self.channel.send.call_args.kwargs['embed'].fields}
                     self.assertIn('<@30>', fields['實際送出者'])
                     self.assertEqual('不同' in fields['實際送出者'], mismatch)
+
+    def refuse_with_form_values(self):
+        """Discord validation errors may quote what the user typed."""
+        self.channel.send.side_effect = discord.HTTPException(SimpleNamespace(status=400, reason='Bad Request'), {
+            'code': 50035, 'message': 'typed-person', 'errors': {'embeds': {'_errors': [
+                {'code': 'INVALID', 'message': 'typed-person'}]}}})
+
+    async def test_refusal_logs_only_error_codes(self):
+        self.refuse_with_form_values()
+        with patch.object(bot_logging, 'logger', Mock()) as logger:
+            await applications.dispatch_anonymous_report(self.interaction, 'typed-person', 'reason')
+            await applications.dispatch_official_application(
+                self.interaction, dict(type='tech_issue', discord_id='匿名', is_anonymous=True, issue='i', content='c'))
+        self.assertEqual(bot_logging.send_log.await_count, 2)
+        for call in bot_logging.send_log.await_args_list:
+            self.assertIn('400', call.args[0])
+            self.assertIn('50035', call.args[0])
+        self.assertNotIn('typed-person', self.logged() + str(logger.mock_calls))
+
+    async def test_failed_reply_hides_neither_refusal_nor_result(self):
+        self.interaction.followup.send.side_effect = http_error()
+        attachment = SimpleNamespace(filename='a.png', to_file=AsyncMock())
+        for case in ('refused', 'no channel', 'attachment'):
+            with self.subTest(case=case):
+                dm = SimpleNamespace(send=AsyncMock())
+                self.interaction.user.create_dm = AsyncMock(return_value=dm)
+                bot_logging.send_log.reset_mock()
+                self.channel.send.side_effect = http_error() if case == 'refused' else None
+                app.bot.get_channel.return_value = None if case == 'no channel' else self.channel
+                attachment.to_file.side_effect = http_error() if case == 'attachment' else None
+                modal = applications.AttachmentUploadModal(dict(target_user='typed-person', reason='reason'))
+                message = SimpleNamespace(attachments=[attachment])
+                with patch.object(app.bot, 'wait_for', AsyncMock(return_value=message)):
+                    await modal.on_submit(self.interaction)
+                self.assertIn('未送出', dm.send.call_args.args[0])
+                self.assertEqual(bot_logging.send_log.await_count, int(case == 'refused'))
+        app.bot.get_channel.return_value = self.channel
+        self.channel.send.side_effect = http_error()
+        await applications.dispatch_official_application(
+            self.interaction, dict(type='tech_issue', discord_id='匿名', is_anonymous=True, issue='i', content='c'))
+        self.assertEqual(bot_logging.send_log.call_args.args[1], 'ERROR')
 
     async def test_application_refused_by_admin_channel_is_answered(self):
         self.channel.send.side_effect = http_error()

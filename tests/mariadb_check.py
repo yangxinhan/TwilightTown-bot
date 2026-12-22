@@ -1,9 +1,12 @@
-"""在真實 MariaDB 上驗證課表遷移、鎖定與回復 SQL。
+r"""在真實 MariaDB 上驗證課表遷移、鎖定與回復 SQL。
 
 腳本建立隨機名稱的暫存資料庫，結束時只刪除該資料庫；不讀取 .env，也不使用 DB_* 設定。
 請使用測試主機，不要使用正式主機。帳號只需要 twilight_check_ 開頭資料庫的權限，建議以專用帳號限制範圍：
 
-    GRANT ALL ON `twilight\\_check\\_%`.* TO 'twilight_check'@'localhost';
+    CREATE USER 'twilight_check'@'127.0.0.1' IDENTIFIED BY '<密碼>';
+    GRANT ALL ON `twilight\_check\_%`.* TO 'twilight_check'@'127.0.0.1';
+
+帳號的主機部分須符合伺服器看到的連入位址；透過 Docker 或從其他主機連線時，請改成實際來源。
 
     TEST_DB_HOST=127.0.0.1 TEST_DB_USER=twilight_check python tests/mariadb_check.py
 
@@ -268,20 +271,32 @@ class StoreChecks(CheckCase):
         self.add()
         self.add(title=' Python')
         self.add(title='中文課 🎓')
+        self.check_choosing_one(lessons())
+
+    def test_choosing_between_identical_lessons(self):
         # 新增指令會擋下完全相同的課程，舊資料仍可能存在。
-        query("""INSERT INTO schedule (date, stime, etime, title, description, teacher, teacher_id)
-                 SELECT date, stime, etime, title, 'other', teacher, teacher_id FROM schedule WHERE title = 'Python'""")
-        before = lessons()
-        self.assertEqual(len(before), 4)
+        columns = 'date, stime, etime, title, description, teacher, teacher_id'
+        values = (DATE, '10:00', '11:00', 'Python', 'lesson', 'teacher', OWNER)
+        try:
+            for _ in range(3):
+                query(f'INSERT INTO schedule ({columns}) VALUES (%s, %s, %s, %s, %s, %s, %s)', values)
+        except Error as error:
+            if error.errno != errorcode.ER_DUP_ENTRY:
+                raise
+            self.skipTest('此資料表結構禁止重複課程')
+        self.check_choosing_one(lessons())
+
+    def check_choosing_one(self, before):
+        """選中間一筆，確認前後的課程都不受影響。"""
+        first, chosen, last = before
         status, choices = self.store.cancel_lesson(DATE, '10:00', OWNER)
         self.assertEqual((status, [row['id'] for row in choices]), (results.AMBIGUOUS, [row['id'] for row in before]))
-        chosen = before[-1]
         self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OTHER, lesson_id=chosen['id'])[0], results.NOT_OWNER)
         self.assertEqual(self.store.edit_lesson(DATE, '10:00', OWNER, lesson_id=chosen['id'],
                                                 new_description='changed')[0], results.OK)
-        self.assertEqual(lessons(), [*before[:-1], dict(chosen, description='changed')])
+        self.assertEqual(lessons(), [first, dict(chosen, description='changed'), last])
         self.assertEqual(self.store.cancel_lesson(DATE, '10:00', OWNER, lesson_id=chosen['id'])[0], results.OK)
-        self.assertEqual(lessons(), before[:-1])
+        self.assertEqual(lessons(), [first, last])
 
     def test_lessons_without_end_time_conflict(self):
         insert_legacy(etime=None)

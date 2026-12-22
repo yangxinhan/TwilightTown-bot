@@ -3,6 +3,7 @@
 import asyncio
 import io
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -243,12 +244,38 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(answer, self.reply(interaction))
         self.assertEqual(self.database.rows(), before)
 
-    async def test_long_choice_list_fits_one_message(self):
+    async def test_long_choice_list_shows_every_id(self):
         for _ in range(30):
             self.database.insert(title='T' * 200)
-        interaction = self.interaction()
-        await self.cancel(interaction)
-        self.assertLessEqual(len(self.reply(interaction)), 2000)
+        self.database.raw.execute('UPDATE schedule SET description = ?', ('D' * 200,))
+        self.database.raw.commit()
+        for action in (self.edit, self.cancel):
+            interaction = self.interaction()
+            await action(interaction)
+            replies = [call.args[0] for call in interaction.followup.send.await_args_list]
+            self.assertTrue(all(len(reply) <= 2000 for reply in replies))
+            self.assertEqual(re.findall(r'編號 `(\d+)`', '\n'.join(replies)), [str(r['id']) for r in self.database.rows()])
+            self.assertTrue(all(call.kwargs['ephemeral'] for call in interaction.followup.send.await_args_list))
+        self.assertEqual(len(self.database.rows()), 30)
+
+    async def test_only_the_middle_of_identical_lessons_changes(self):
+        for _ in range(3):
+            self.database.insert()
+        first, middle, last = self.database.rows()
+        await self.edit(self.interaction(), lesson_id=middle['id'], new_description='changed')
+        self.assertEqual(self.database.rows(), [first, dict(middle, description='changed'), last])
+        await self.cancel(self.interaction(), lesson_id=middle['id'])
+        self.assertEqual(self.database.rows(), [first, last])
+
+    async def test_choices_describe_unusual_old_rows(self):
+        self.database.insert(teacher_id=None, title=None)
+        self.database.insert(etime='11:00:15')
+        self.database.insert(etime='11:00:45')
+        for action in (self.edit, self.cancel):
+            interaction = self.interaction()
+            await action(interaction)
+            for text in ('無標題', '結束時間 11:00，', '11:00:15', '11:00:45'):
+                self.assertIn(text, self.reply(interaction))
 
     async def test_legacy_lesson_in_same_slot_requires_a_choice(self):
         self.database.insert(teacher_id=None, title='Old')

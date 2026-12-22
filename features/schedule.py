@@ -105,23 +105,30 @@ async def report_schedule_db_error(interaction, action, error, *, connect_action
 
 def lesson_choice(lesson):
     """同時段課程的選項；換行與過長的內容會縮短。"""
-    title = " ".join(lesson['title'].split())[:50]
+    title = " ".join((lesson['title'] or '（無標題）').split())[:50]
     description = " ".join((lesson['description'] or '').split())[:40]
-    end = "未設定" if lesson['etime'] is None else format_lesson_time(lesson['etime'])
+    end = "未設定" if lesson['etime'] is None else str(lesson['etime'])
+    if end.endswith(':00'):  # 秒數不為零時保留，才能分辨只差秒數的舊課。
+        end = format_lesson_time(end)
     return f"• 編號 `{lesson['id']}`：「{title}」結束時間 {end}，內容：{description or '無'}"
 
 
 def schedule_refusal(status, verb, date, stime, lessons=None):
-    """修改／取消被拒絕時的回覆。"""
+    """修改／取消被拒絕時的回覆，為一或多則訊息。"""
     if status == schedule_results.AMBIGUOUS:
-        choices = "\n".join(map(lesson_choice, lessons))
-        return (f"❌ 在 {date} {stime} 有多堂課程，尚未{verb}任何課程。"
-                f"請在 `lesson_id` 填入編號，指定其中一堂：\n{choices}")[:2000]
+        messages = [f"❌ 在 {date} {stime} 有多堂課程，尚未{verb}任何課程。請在 `lesson_id` 填入編號，指定其中一堂："]
+        for choice in map(lesson_choice, lessons):
+            # 每則上限 2000 字；分則發送，不省略任何編號。
+            if len(messages[-1]) + 1 + len(choice) > 2000:
+                messages.append(choice)
+            else:
+                messages[-1] += f"\n{choice}"
+        return messages
     if status == schedule_results.NOT_OWNER:
-        return f"❌ 您只能{verb}自己的課程。"
+        return [f"❌ 您只能{verb}自己的課程。"]
     if status == schedule_results.OWNER_MISSING:
-        return f"❌ 此時段有尚未登記擁有者 ID 的舊課程，請聯絡管理員回填後再{verb}。"
-    return f"❌ 在 {date} {stime} 沒有找到課程。"
+        return [f"❌ 此時段有尚未登記擁有者 ID 的舊課程，請聯絡管理員回填後再{verb}。"]
+    return [f"❌ 在 {date} {stime} 沒有找到課程。"]
 
 
 # 課表指令群組
@@ -266,7 +273,8 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         await interaction.followup.send("❌ 修改後的課程與其他課程衝突，請檢查時間。", ephemeral=True)
         return
     if status != schedule_results.OK:
-        await interaction.followup.send(schedule_refusal(status, "修改", date, stime, lessons), ephemeral=True)
+        for message in schedule_refusal(status, "修改", date, stime, lessons):
+            await interaction.followup.send(message, ephemeral=True)
         return
     course = lessons[0]
 
@@ -326,7 +334,8 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str,
         await report_schedule_db_error(interaction, "取消課程", e)
         return
     if status != schedule_results.OK:
-        await interaction.followup.send(schedule_refusal(status, "取消", date, time, lessons), ephemeral=True)
+        for message in schedule_refusal(status, "取消", date, time, lessons):
+            await interaction.followup.send(message, ephemeral=True)
         return
     course = lessons[0]
 

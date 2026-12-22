@@ -8,10 +8,15 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
 from mysql.connector import Error
 
 from test_tutoring import app, http_error, member
 
+import bot_logging
+import database
+import events
+from features import schedule, tutoring
 from schedule_store import ScheduleStore
 
 
@@ -88,8 +93,8 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.database = SqliteDatabase()
         self.addCleanup(self.database.raw.close)
-        for item in (patch.object(app, 'schedule_store', ScheduleStore(lambda: self.database)),
-                     patch.object(app, 'send_log', AsyncMock()), patch.object(app, 'logger', Mock())):
+        for item in (patch.object(schedule, 'schedule_store', ScheduleStore(lambda: self.database)),
+                     patch.object(bot_logging, 'send_log', AsyncMock()), patch.object(bot_logging, 'logger', Mock())):
             item.start()
             self.addCleanup(item.stop)
 
@@ -107,13 +112,13 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         return interaction.followup.send.call_args.args[0]
 
     async def add(self, interaction):
-        await app.add_class.callback(interaction, '2026-11-25', '10:00', '11:00', 'Python', 'lesson')
+        await schedule.add_class.callback(interaction, '2026-11-25', '10:00', '11:00', 'Python', 'lesson')
 
     async def edit(self, interaction, **changes):
-        await app.edit_class.callback(interaction, '2026-11-25', '10:00', **changes)
+        await schedule.edit_class.callback(interaction, '2026-11-25', '10:00', **changes)
 
     async def cancel(self, interaction):
-        await app.cancel_class.callback(interaction, '2026-11-25', '10:00')
+        await schedule.cancel_class.callback(interaction, '2026-11-25', '10:00')
 
     async def test_add_records_owner_id_and_rejects_exact_duplicate(self):
         first, second = self.interaction(), self.interaction(name='renamed')
@@ -204,7 +209,7 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.database.rows(), before)
 
     async def test_connection_failure_keeps_its_own_message(self):
-        with patch.object(app, 'schedule_store', ScheduleStore(lambda: None)):
+        with patch.object(schedule, 'schedule_store', ScheduleStore(lambda: None)):
             for action in (self.add, self.edit, self.cancel):
                 interaction = self.interaction()
                 await action(interaction)
@@ -229,7 +234,7 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
                 interaction.followup.send.side_effect = reply
                 self.database.closes = 0
                 self.database.threads.clear()
-                with patch.object(app, 'schedule_store', ScheduleStore(connect)):
+                with patch.object(schedule, 'schedule_store', ScheduleStore(connect)):
                     await action(interaction)
                 interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
                 interaction.followup.send.assert_awaited_once()
@@ -246,7 +251,7 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
 
         interaction = self.interaction()
         interaction.followup.send.side_effect = send
-        await app.view_schedule.callback(interaction, '2026-11-25')
+        await schedule.view_schedule.callback(interaction, '2026-11-25')
         self.assertEqual(interaction.followup.send.call_args.kwargs['embed'].fields[0].name,
                          '⏰ 10:00~11:00 Python')
         self.assertNotIn(loop_thread, self.database.threads)
@@ -254,14 +259,14 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         self.database.closes = 0
         interaction = self.interaction()
         interaction.followup.send.side_effect = send
-        await app.today_schedule.callback(interaction)
+        await schedule.today_schedule.callback(interaction)
         self.assertEqual(interaction.followup.send.call_args.kwargs['embed'].description,
                          '今天沒有安排任何課程喔！')
 
         self.database.closes = 0
         channel = SimpleNamespace(send=AsyncMock(side_effect=send))
         with patch.object(app.bot, 'get_channel', return_value=channel):
-            await app.send_daily_schedule.coro()
+            await schedule.send_daily_schedule.coro()
         channel.send.assert_awaited_once()
         self.assertNotIn(loop_thread, self.database.threads)
 
@@ -269,7 +274,7 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
         for index in range(30):
             self.database.insert(title=f'lesson-{index}')
         interaction = self.interaction()
-        await app.view_schedule.callback(interaction, '2026-11-25')
+        await schedule.view_schedule.callback(interaction, '2026-11-25')
         embeds = [call.kwargs['embed'] for call in interaction.followup.send.call_args_list]
         self.assertEqual([len(embed.fields) for embed in embeds], [25, 5])
         self.assertEqual(sum(len(embed.fields) for embed in embeds), 30)
@@ -281,7 +286,7 @@ class LessonEmbedTests(unittest.TestCase):
                 'title': 'Python', 'description': 'lesson', 'teacher': 'teacher', **values}
 
     def build(self, rows):
-        return app.build_lesson_embeds(rows, title='課表', color=app.discord.Color.blue(), empty_text='無')
+        return schedule.build_lesson_embeds(rows, title='課表', color=discord.Color.blue(), empty_text='無')
 
     def test_timedelta_times_drop_seconds(self):
         field = self.build([self.lesson()])[0].fields[0]
@@ -306,36 +311,36 @@ class PoolRetryTests(unittest.TestCase):
     def setUp(self):
         self.clock = [1000.0]
         self.pool_class = Mock()
-        for item in (patch.object(app, 'db_pool', None), patch.object(app, '_pool_requested', False),
-                     patch.object(app, '_pool_failed_at', None), patch.object(app, 'logger', Mock()),
-                     patch.object(app.pooling, 'MySQLConnectionPool', self.pool_class),
-                     patch.object(app.time, 'monotonic', side_effect=lambda: self.clock[0])):
+        for item in (patch.object(database, 'db_pool', None), patch.object(database, '_pool_requested', False),
+                     patch.object(database, '_pool_failed_at', None), patch.object(bot_logging, 'logger', Mock()),
+                     patch.object(database.pooling, 'MySQLConnectionPool', self.pool_class),
+                     patch.object(database.time, 'monotonic', side_effect=lambda: self.clock[0])):
             item.start()
             self.addCleanup(item.stop)
 
     def test_no_pool_without_initialisation(self):
-        self.assertIsNone(app.get_db_connection())
+        self.assertIsNone(database.get_db_connection())
         self.pool_class.assert_not_called()
 
     def test_failed_pool_is_retried_after_cooldown(self):
         pool = Mock()
         self.pool_class.side_effect = [Error('down'), Error('down'), pool]
-        app.initialize_database()
-        self.assertIsNone(app.get_db_connection())
+        database.initialize_database()
+        self.assertIsNone(database.get_db_connection())
         self.assertEqual(self.pool_class.call_count, 1)
-        self.clock[0] += app.DB_POOL_RETRY_SECONDS
-        self.assertIsNone(app.get_db_connection())
-        self.assertIsNone(app.get_db_connection())
+        self.clock[0] += database.DB_POOL_RETRY_SECONDS
+        self.assertIsNone(database.get_db_connection())
+        self.assertIsNone(database.get_db_connection())
         self.assertEqual(self.pool_class.call_count, 2)
-        self.clock[0] += app.DB_POOL_RETRY_SECONDS
-        self.assertIs(app.get_db_connection(), pool.get_connection.return_value)
-        app.get_db_connection()
+        self.clock[0] += database.DB_POOL_RETRY_SECONDS
+        self.assertIs(database.get_db_connection(), pool.get_connection.return_value)
+        database.get_db_connection()
         self.assertEqual(self.pool_class.call_count, 3)
 
     def test_concurrent_callers_create_one_pool(self):
         self.pool_class.side_effect = Error('down')
-        app.initialize_database()
-        self.clock[0] += app.DB_POOL_RETRY_SECONDS
+        database.initialize_database()
+        self.clock[0] += database.DB_POOL_RETRY_SECONDS
         entered, release = threading.Event(), threading.Event()
 
         def slow_pool(**kwargs):
@@ -345,12 +350,12 @@ class PoolRetryTests(unittest.TestCase):
 
         self.pool_class.reset_mock(side_effect=True)
         self.pool_class.side_effect = slow_pool
-        first = threading.Thread(target=app.get_db_connection)
+        first = threading.Thread(target=database.get_db_connection)
         first.start()
         try:
             self.assertTrue(entered.wait(5))
             # A second caller neither blocks on the attempt nor starts another.
-            self.assertIsNone(app.get_db_connection())
+            self.assertIsNone(database.get_db_connection())
         finally:
             release.set()
             first.join(5)
@@ -368,12 +373,12 @@ class StartupOnceTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(app.bot, 'get_channel', self.get_channel),
                      patch.object(app.bot, 'add_view'),
                      patch.object(app.bot.tree, 'sync', self.sync),
-                     patch.object(app, 'send_log', AsyncMock()), patch.object(app, 'logger', Mock()),
-                     patch.object(app, '_tag_message_ready', False),
-                     patch.object(app, '_startup_announced', False),
-                     patch.object(app.check_expired_tutoring_requests, 'is_running', return_value=True),
-                     patch.object(app.delete_archived_tutoring_channels, 'is_running', return_value=True),
-                     patch.object(app.send_daily_schedule, 'is_running', return_value=True)):
+                     patch.object(bot_logging, 'send_log', AsyncMock()), patch.object(bot_logging, 'logger', Mock()),
+                     patch.object(events, '_tag_message_ready', False),
+                     patch.object(events, '_startup_announced', False),
+                     patch.object(tutoring.check_expired_tutoring_requests, 'is_running', return_value=True),
+                     patch.object(tutoring.delete_archived_tutoring_channels, 'is_running', return_value=True),
+                     patch.object(schedule.send_daily_schedule, 'is_running', return_value=True)):
             item.start()
             self.addCleanup(item.stop)
 
@@ -383,18 +388,18 @@ class StartupOnceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sync_happens_in_setup_hook_only(self):
         await app.bot.setup_hook()
-        await app.on_ready()
-        await app.on_ready()
+        await events.on_ready()
+        await events.on_ready()
         self.sync.assert_awaited_once()
 
     async def test_sync_failure_is_logged_and_nonfatal(self):
         self.sync.side_effect = http_error()
         await app.bot.setup_hook()
-        app.logger.exception.assert_called_once()
+        bot_logging.logger.exception.assert_called_once()
 
     async def test_tag_message_is_checked_once(self):
-        await app.on_ready()
-        await app.on_ready()
+        await events.on_ready()
+        await events.on_ready()
         self.channel.send.assert_awaited_once()
 
     async def test_concurrent_ready_events_send_one_tag_message(self):
@@ -402,21 +407,21 @@ class StartupOnceTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
 
         self.channel.send.side_effect = send
-        await asyncio.gather(app.on_ready(), app.on_ready())
+        await asyncio.gather(events.on_ready(), events.on_ready())
         self.channel.send.assert_awaited_once()
 
     async def test_failed_tag_check_is_retried_on_next_ready(self):
         self.channel.send.side_effect = [http_error(), None]
-        await app.on_ready()
-        await app.on_ready()
-        await app.on_ready()
+        await events.on_ready()
+        await events.on_ready()
+        await events.on_ready()
         self.assertEqual(self.channel.send.await_count, 2)
 
     async def test_missing_tag_channel_is_retried(self):
         self.get_channel.return_value = None
-        await app.on_ready()
+        await events.on_ready()
         self.get_channel.return_value = self.channel
-        await app.on_ready()
+        await events.on_ready()
         self.channel.send.assert_awaited_once()
 
 

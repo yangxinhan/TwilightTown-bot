@@ -186,10 +186,10 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shared_slot_picks_own_lesson_and_cancels_by_id(self):
         self.database.insert(teacher='other', teacher_id=31)
-        self.database.insert(teacher='legacy', teacher_id=None)
+        self.database.insert(teacher='legacy', teacher_id=None, title='Old')
         self.database.insert()
         interaction = self.interaction()
-        await self.cancel(interaction)
+        await self.cancel(interaction, title='Python')
         self.assertIn('Python', self.reply(interaction))
         self.assertEqual([r['id'] for r in self.database.rows()], [1, 2])
 
@@ -223,8 +223,36 @@ class ScheduleCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_identical_lessons_can_still_be_cancelled(self):
         self.database.insert()
         self.database.insert()
+        self.database.insert(teacher='other', teacher_id=31)
         await self.cancel(self.interaction())
-        self.assertEqual(len(self.database.rows()), 1)
+        self.assertEqual([r['teacher_id'] for r in self.database.rows()], [31])
+
+    async def test_identical_lessons_are_edited_together(self):
+        self.database.insert()
+        self.database.insert()
+        self.database.raw.execute("UPDATE schedule SET description = 'second' WHERE id = 2")
+        self.database.raw.commit()
+        interaction = self.interaction()
+        await self.edit(interaction, new_stime='14:00')
+        self.assertIn('已成功修改', self.reply(interaction))
+        self.assertEqual([(r['stime'], r['description']) for r in self.database.rows()],
+                         [('14:00', 'lesson'), ('14:00', 'second')])
+
+    async def test_legacy_lesson_in_same_slot_requires_a_choice(self):
+        self.database.insert(teacher_id=None, title='Old')
+        self.database.insert()
+        before = self.database.rows()
+        for action in (self.edit, self.cancel):
+            interaction = self.interaction()
+            await action(interaction)
+            for text in ('多堂', 'Old', 'Python'):
+                self.assertIn(text, self.reply(interaction))
+            legacy = self.interaction()
+            await action(legacy, title='Old')
+            self.assertIn('管理員', self.reply(legacy))
+        self.assertEqual(self.database.rows(), before)
+        await self.cancel(self.interaction(), title='Python')
+        self.assertEqual([r['title'] for r in self.database.rows()], ['Old'])
 
     async def test_deadlock_is_retried_and_other_errors_are_not(self):
         for errno, attempts, saved in ((1213, 2, True), (1205, 1, False)):
@@ -452,16 +480,25 @@ class StartupOnceTests(unittest.IsolatedAsyncioTestCase):
         for message in ():
             yield message
 
-    async def test_sync_happens_in_setup_hook_only(self):
-        await app.bot.setup_hook()
-        await events.on_ready()
-        await events.on_ready()
-        self.sync.assert_awaited_once()
+    async def test_slow_sync_blocks_neither_startup_nor_ready(self):
+        release = asyncio.Event()
 
-    async def test_sync_failure_is_logged_and_nonfatal(self):
-        self.sync.side_effect = http_error()
-        await app.bot.setup_hook()
-        bot_logging.logger.exception.assert_called_once()
+        async def rate_limited():
+            await release.wait()
+            return []
+
+        self.sync.side_effect = rate_limited
+        with patch.object(events, '_commands_synced', False):
+            await asyncio.wait_for(app.bot.setup_hook(), 1)
+            await asyncio.wait_for(events.on_ready(), 1)
+            await asyncio.sleep(0)
+            await asyncio.wait_for(events.on_ready(), 1)
+            self.channel.send.assert_awaited_once()
+            self.sync.assert_awaited_once()
+            release.set()
+            await asyncio.wait_for(events.sync_commands.get_task(), 1)
+            await events.on_ready()
+        self.sync.assert_awaited_once()
 
     async def test_tag_message_is_checked_once(self):
         await events.on_ready()

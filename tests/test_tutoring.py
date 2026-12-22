@@ -253,8 +253,9 @@ class TutoringFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_registers_stateless_persistent_views(self):
         with patch.object(app.bot, 'add_view') as add_view, \
-                patch.object(app.bot.tree, 'sync', AsyncMock(return_value=[])):
+                patch.object(app.bot.tree, 'sync', AsyncMock(return_value=[])) as sync:
             await app.bot.setup_hook()
+        sync.assert_not_awaited()
         self.assertEqual(add_view.call_count, 3)
         self.assertTrue(all(call.args[0].is_persistent() for call in add_view.call_args_list))
 

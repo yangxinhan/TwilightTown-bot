@@ -28,33 +28,26 @@ async def setup_hook():
     bot.add_view(tutoring.TutoringRequestView())
     bot.add_view(tutoring.CloseTutoringChannelView())
     bot.add_view(tag_preference.TagPreferenceView())
-    # The channel cache is still empty here, so log locally only.
-    await sync_commands()
 
 
+@tasks.loop(minutes=5)
 async def sync_commands():
-    """回傳錯誤；None 代表同步成功。"""
+    """在背景同步指令，失敗則重試，成功後停止。
+
+    不可在 setup_hook 等待：被限速時 discord.py 會一直等到解除，使 bot 無法上線。
+    """
     global _commands_synced
     try:
         synced = await bot.tree.sync()
     except Exception as e:
         bot_logging.logger.exception("❌ 指令同步失敗")
-        return e
-    _commands_synced = True
-    bot_logging.logger.info("✅ 已同步 %d 個指令", len(synced))
-    return None
-
-
-@tasks.loop(minutes=5)
-async def retry_command_sync():
-    """啟動時同步失敗才會執行，成功後停止。"""
-    error = await sync_commands()
-    if error is None:
-        await bot_logging.send_log("指令重新同步成功", "SUCCESS")
-        retry_command_sync.stop()
-    elif retry_command_sync.current_loop == 0:
         # 只在第一次通知頻道，後續失敗記錄於本機日誌。
-        await bot_logging.send_log(f"❌ 指令同步失敗，將每 5 分鐘重試: {error}", "ERROR")
+        if sync_commands.current_loop == 0:
+            await bot_logging.send_log(f"❌ 指令同步失敗，將每 5 分鐘重試: {e}", "ERROR")
+        return
+    _commands_synced = True
+    sync_commands.stop()
+    await bot_logging.send_log(f"已同步 {len(synced)} 個指令", "SUCCESS")
 
 
 @bot.event
@@ -68,8 +61,8 @@ async def on_ready():
         _startup_announced = True
         await bot_logging.send_log(f"✅ Bot 已啟動並就緒。版本：{bot.user.name}", "SUCCESS")
 
-    if not _commands_synced and not retry_command_sync.is_running():
-        retry_command_sync.start()
+    if not _commands_synced and not sync_commands.is_running():
+        sync_commands.start()
 
     # 在 Bot 首次啟動時發送 Tag 偏好設置消息
     async with _tag_message_lock:

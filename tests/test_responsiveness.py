@@ -83,21 +83,19 @@ class OutageTests(unittest.IsolatedAsyncioTestCase):
 
 class CommandSyncRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_sync_is_retried_until_it_succeeds(self):
-        sync = AsyncMock(side_effect=[RuntimeError('startup'), RuntimeError('first'), RuntimeError('second'), []])
-        with patch.object(app.bot.tree, 'sync', sync), patch.object(app.bot, 'add_view'), \
+        sync = AsyncMock(side_effect=[RuntimeError('first'), RuntimeError('second'), []])
+        with patch.object(app.bot.tree, 'sync', sync), \
                 patch.object(events, '_commands_synced', False), \
                 patch.object(bot_logging, 'logger', Mock()), \
                 patch.object(bot_logging, 'send_log', AsyncMock()) as send_log:
-            await events.setup_hook()
-            self.assertFalse(events._commands_synced)
-            events.retry_command_sync.change_interval(seconds=0.01)
-            self.addCleanup(events.retry_command_sync.change_interval, minutes=5)
-            await asyncio.wait_for(events.retry_command_sync.start(), 2)
+            events.sync_commands.change_interval(seconds=0.01)
+            self.addCleanup(events.sync_commands.change_interval, minutes=5)
+            await asyncio.wait_for(events.sync_commands.start(), 2)
             self.assertTrue(events._commands_synced)
-        self.assertEqual(sync.await_count, 4)
+        self.assertEqual(sync.await_count, 3)
         self.assertEqual([call.args[1] for call in send_log.await_args_list], ['ERROR', 'SUCCESS'])
 
-    async def test_ready_starts_retry_only_after_failed_sync(self):
+    async def test_ready_starts_sync_only_until_it_succeeded(self):
         user = SimpleNamespace(name='bot')
         for synced in (False, True):
             with self.subTest(synced=synced), patch.object(app.bot._connection, 'user', user), \
@@ -108,7 +106,7 @@ class CommandSyncRetryTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(tutoring.check_expired_tutoring_requests, 'is_running', return_value=True), \
                     patch.object(tutoring.delete_archived_tutoring_channels, 'is_running', return_value=True), \
                     patch.object(schedule.send_daily_schedule, 'is_running', return_value=True), \
-                    patch.object(events.retry_command_sync, 'start') as start:
+                    patch.object(events.sync_commands, 'start') as start:
                 await events.on_ready()
                 self.assertEqual(start.called, not synced)
 

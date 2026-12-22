@@ -107,7 +107,7 @@ def schedule_refusal(status, verb, date, stime, lessons=None):
     """修改／取消被拒絕時的回覆。"""
     if status == schedule_results.AMBIGUOUS:
         choices = "\n".join(f"• {lesson['title']}（結束時間 {format_lesson_time(lesson['etime'])}）" for lesson in lessons)
-        return (f"❌ 您在 {date} {stime} 有多堂課程，尚未{verb}任何課程。"
+        return (f"❌ 在 {date} {stime} 有多堂課程，尚未{verb}任何課程。"
                 f"請加上 `title`（標題也相同時再加 `etime`）指定其中一堂：\n{choices}")[:2000]
     if status == schedule_results.NOT_OWNER:
         return f"❌ 您只能{verb}自己的課程。"
@@ -250,7 +250,7 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
 
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
-        status, course = await asyncio.to_thread(
+        status, lessons = await asyncio.to_thread(
             schedule_store.edit_lesson, date, stime, interaction.user.id,
             new_date=new_date, new_stime=new_stime, new_etime=new_etime,
             new_title=new_title, new_description=new_description, title=title, etime=etime,
@@ -262,8 +262,9 @@ async def edit_class(interaction: discord.Interaction, date: str, stime: str,
         await interaction.followup.send("❌ 修改後的課程與其他課程衝突，請檢查時間。", ephemeral=True)
         return
     if status != schedule_results.OK:
-        await interaction.followup.send(schedule_refusal(status, "修改", date, stime, course), ephemeral=True)
+        await interaction.followup.send(schedule_refusal(status, "修改", date, stime, lessons), ephemeral=True)
         return
+    course = lessons[0]
 
     # 構建修改摘要
     changes = []
@@ -317,15 +318,16 @@ async def cancel_class(interaction: discord.Interaction, date: str, time: str,
 
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
-        status, course = await asyncio.to_thread(
+        status, lessons = await asyncio.to_thread(
             schedule_store.cancel_lesson, date, time, interaction.user.id, title=title, etime=etime
         )
     except Error as e:
         await report_schedule_db_error(interaction, "取消課程", e)
         return
     if status != schedule_results.OK:
-        await interaction.followup.send(schedule_refusal(status, "取消", date, time, course), ephemeral=True)
+        await interaction.followup.send(schedule_refusal(status, "取消", date, time, lessons), ephemeral=True)
         return
+    course = lessons[0]
 
     await interaction.followup.send(
         f"✅ 課程 **{course['title']}** (於 {date} {time}) 已成功取消。",

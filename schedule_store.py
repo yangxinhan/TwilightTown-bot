@@ -84,9 +84,10 @@ class ScheduleStore(BaseStore):
 
     @staticmethod
     def _find_owned(cursor, date, stime, user_id, title, etime):
-        """Return (status, lesson), locking the slot until the transaction ends.
+        """Return (status, lessons), locking the slot until the transaction ends.
 
-        AMBIGUOUS returns the matching lessons instead of a single one.
+        OK returns the caller's lesson, plus any copies equal in title and both
+        times; AMBIGUOUS returns the lessons to choose from.
         """
         cursor.execute(
             """SELECT id, title, etime, description, teacher, teacher_id
@@ -94,61 +95,65 @@ class ScheduleStore(BaseStore):
             (date, stime),
         )
         lessons = cursor.fetchall()
-        owned = [lesson for lesson in lessons if lesson['teacher_id'] == user_id]
-        if owned:
-            matches = [lesson for lesson in owned
-                       if (not title or lesson['title'].strip() == title.strip())
-                       and (not etime or _minutes(lesson['etime']) == _minutes(etime))]
-            if not matches:
-                return NOT_FOUND, None
-            # Lessons equal in title and both times are interchangeable.
-            if len({(lesson['title'], _minutes(lesson['etime'])) for lesson in matches}) > 1:
-                return AMBIGUOUS, matches
-            return OK, matches[0]
         if not lessons:
-            return NOT_FOUND, None
-        if any(lesson['teacher_id'] is None for lesson in lessons):
-            return OWNER_MISSING, None
-        return NOT_OWNER, None
+            return NOT_FOUND, []
+        has_legacy = any(lesson['teacher_id'] is None for lesson in lessons)
+        if not any(lesson['teacher_id'] == user_id for lesson in lessons):
+            return (OWNER_MISSING if has_legacy else NOT_OWNER), []
+        # A lesson without an owner ID may be the one the caller means.
+        matches = [lesson for lesson in lessons
+                   if lesson['teacher_id'] in (user_id, None)
+                   and (not title or lesson['title'].strip() == title.strip())
+                   and (not etime or _minutes(lesson['etime']) == _minutes(etime))]
+        if not matches:
+            return NOT_FOUND, []
+        if len({(lesson['title'].strip(), _minutes(lesson['etime'])) for lesson in matches}) > 1:
+            return AMBIGUOUS, matches
+        owned = [lesson for lesson in matches if lesson['teacher_id'] == user_id]
+        return (OK, owned) if owned else (OWNER_MISSING, [])
 
     @retry_deadlock
     def edit_lesson(self, date, stime, user_id, *, title=None, etime=None, new_date=None, new_stime=None,
                     new_etime=None, new_title=None, new_description=None):
-        """Return (status, lesson before the edit), or the choices when ambiguous."""
+        """Return (status, lessons before the edit), or the choices when ambiguous."""
         with self._cursor(write=True) as cursor:
-            status, lesson = self._find_owned(cursor, date, stime, user_id, title, etime)
+            status, lessons = self._find_owned(cursor, date, stime, user_id, title, etime)
             if status != OK:
-                return status, lesson
+                return status, lessons
+            lesson = lessons[0]
+            ids = [copy['id'] for copy in lessons]
             update_date = new_date or date
             update_stime = new_stime or stime
             update_etime = new_etime or lesson['etime']
             update_title = new_title or lesson['title']
-            update_description = new_description or lesson['description']
+            placeholders = ', '.join(['%s'] * len(ids))
             cursor.execute(
-                """SELECT id FROM schedule
-                   WHERE date = %s AND stime = %s AND etime = %s AND title = %s
-                     AND (teacher_id = %s OR (teacher_id IS NULL AND teacher = %s))
-                     AND id != %s
-                   FOR UPDATE""",
+                f"""SELECT id FROM schedule
+                    WHERE date = %s AND stime = %s AND etime = %s AND title = %s
+                      AND (teacher_id = %s OR (teacher_id IS NULL AND teacher = %s))
+                      AND id NOT IN ({placeholders})
+                    FOR UPDATE""",
                 (update_date, update_stime, update_etime, update_title,
-                 user_id, lesson['teacher'], lesson['id']),
+                 user_id, lesson['teacher'], *ids),
             )
             if cursor.fetchall():
-                return CONFLICT, None
-            cursor.execute(
-                """UPDATE schedule
-                   SET date = %s, stime = %s, etime = %s, title = %s, description = %s
-                   WHERE id = %s""",
-                (update_date, update_stime, update_etime, update_title,
-                 update_description, lesson['id']),
-            )
-            return OK, lesson
+                return CONFLICT, []
+            for copy in lessons:
+                cursor.execute(
+                    """UPDATE schedule
+                       SET date = %s, stime = %s, etime = %s, title = %s, description = %s
+                       WHERE id = %s""",
+                    (update_date, update_stime, update_etime, update_title,
+                     new_description or copy['description'], copy['id']),
+                )
+            return OK, lessons
 
     @retry_deadlock
     def cancel_lesson(self, date, stime, user_id, *, title=None, etime=None):
-        """Return (status, cancelled lesson), or the choices when ambiguous."""
+        """Return (status, cancelled lessons), or the choices when ambiguous."""
         with self._cursor(write=True) as cursor:
-            status, lesson = self._find_owned(cursor, date, stime, user_id, title, etime)
+            status, lessons = self._find_owned(cursor, date, stime, user_id, title, etime)
             if status == OK:
-                cursor.execute("DELETE FROM schedule WHERE id = %s", (lesson['id'],))
-            return status, lesson
+                for lesson in lessons:
+                    cursor.execute("DELETE FROM schedule WHERE id = %s", (lesson['id'],))
+            return status, lessons

@@ -287,6 +287,39 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([call.args[1] for call in bot_logging.send_log.await_args_list],
                                      ['ERROR', 'ERROR'] if refused else ['WARNING', 'SUCCESS'])
 
+    async def test_unconfirmed_delivery_asks_not_to_resend(self):
+        server_error = discord.DiscordServerError(SimpleNamespace(status=504, reason='Gateway Timeout'), 'typed-person')
+        application = dict(type='tech_issue', discord_id='匿名', is_anonymous=True, issue='i', content='c')
+        message = SimpleNamespace(attachments=[SimpleNamespace(filename='a.png', to_file=AsyncMock())])
+        for error in (asyncio.TimeoutError(), ConnectionResetError('typed-person'), aiohttp.ServerDisconnectedError(),
+                      server_error):
+            with self.subTest(error=type(error).__name__):
+                self.channel.send.side_effect = error
+                bot_logging.send_log.reset_mock()
+                self.interaction.followup.send.reset_mock()
+                dm = SimpleNamespace(send=AsyncMock())
+                self.interaction.user.create_dm = AsyncMock(return_value=dm)
+                modal = applications.AttachmentUploadModal(dict(target_user='typed-person', reason='reason'))
+                with patch.object(app.bot, 'wait_for', AsyncMock(return_value=message)):
+                    await modal.on_submit(self.interaction)
+                await applications.dispatch_official_application(self.interaction, application)
+                replies = [call.args[0] for call in self.interaction.followup.send.await_args_list]
+                self.assertEqual(len(replies), 2)
+                for text in (dm.send.call_args.args[0], *replies):
+                    self.assertIn('無法確認', text)
+                    self.assertIn('不要重複送出', text)
+                    self.assertNotIn('未送出', text)
+                self.assertEqual([call.args[1] for call in bot_logging.send_log.await_args_list], ['ERROR', 'ERROR'])
+                self.assertNotIn('typed-person', self.logged())
+                self.assertNotIn('user-30', self.logged())
+
+    async def test_connection_loss_before_sending_is_answered(self):
+        attachment = SimpleNamespace(filename='a.png', to_file=AsyncMock(side_effect=asyncio.TimeoutError()))
+        self.assertIs(await applications.dispatch_anonymous_report(
+            self.interaction, 'typed-person', 'reason', attachments=[attachment]), False)
+        self.assertIn('檢舉未送出', self.interaction.followup.send.call_args.args[0])
+        self.channel.send.assert_not_awaited()
+
     async def test_every_undelivered_report_reply_says_so(self):
         attachment = SimpleNamespace(filename='a.png', to_file=AsyncMock(side_effect=http_error()))
         for admin_id, channel, attachments in ((0, self.channel, []), (1, None, []), (1, self.channel, [attachment])):
@@ -331,6 +364,14 @@ class PrivacyAndIdentityTests(unittest.IsolatedAsyncioTestCase):
                 user.display_name = name
                 text = await tutoring.tutoring_mention(user)
                 self.assertNotRegex(text, r'@(everyone|here|\d{17,20})')
+
+
+class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_lookup_falls_back_to_the_id(self):
+        for error in (http_error(), asyncio.TimeoutError(), aiohttp.ServerDisconnectedError()):
+            with self.subTest(error=type(error).__name__):
+                client = SimpleNamespace(fetch_user=AsyncMock(side_effect=error))
+                self.assertEqual(await applications.get_user_display_name(client, '20'), 'ID: 20')
 
 
 class AnswerFirstTests(unittest.IsolatedAsyncioTestCase):

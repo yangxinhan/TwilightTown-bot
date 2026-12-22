@@ -13,6 +13,9 @@ import config
 from client import bot
 from formatting import embed_field_value
 
+# discord.py 不會包裝連線中斷與逾時的例外。
+CONNECTION_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+
 
 # 檢舉文件確認按鈕 View
 class ConfirmReportView(ui.View):
@@ -339,9 +342,11 @@ class AttachmentUploadModal(ui.Modal):
         try:
             if delivered:
                 await dm_channel.send("✅ 您的檢舉已送出，感謝您的回報！")
+            elif delivered is None:
+                await dm_channel.send("⚠️ 無法確認您的檢舉是否送達，請先詢問管理員，不要重複送出。")
             else:
                 await dm_channel.send("❌ 您的檢舉未送出，請稍後重試或直接聯絡管理員。若伺服器中有回覆訊息，可查看原因。")
-        except discord.HTTPException:
+        except (discord.HTTPException, *CONNECTION_ERRORS):
             bot_logging.logger.warning("無法發送檢舉提交私訊確認", exc_info=True)
 
 
@@ -358,24 +363,42 @@ async def get_user_display_name(bot: discord.Client, user_id_str: str) -> str:
             return f"{user.name}（ID: {user_id}）"
         else:
             return f"未知用戶（ID: {user_id}）"
-    except (ValueError, discord.NotFound, discord.HTTPException):
+    except (ValueError, discord.HTTPException, *CONNECTION_ERRORS):
         return f"ID: {user_id_str}"
 
 
-def _error_codes(error: discord.HTTPException) -> str:
-    """只取錯誤代碼；錯誤原文與堆疊可能帶有使用者填寫的內容。"""
-    return f"HTTP {error.status}，錯誤代碼 {error.code}"
+def _error_summary(error: Exception) -> str:
+    """只取錯誤代碼或類型；錯誤原文與堆疊可能帶有使用者填寫的內容。"""
+    if isinstance(error, discord.HTTPException):
+        return f"HTTP {error.status}，錯誤代碼 {error.code}"
+    return type(error).__name__
 
 
 async def _reply_result(interaction: discord.Interaction, content: str) -> None:
     """回覆處理結果。回覆失敗（例如互動過期或斷線）不影響已確定的結果與後續處理。"""
     try:
         await interaction.followup.send(content, ephemeral=True)
-    except discord.HTTPException as e:
-        bot_logging.logger.warning("無法回覆申請或檢舉結果（%s）", _error_codes(e))
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-        # discord.py 不會包裝連線中斷與逾時的例外。
-        bot_logging.logger.warning("無法回覆申請或檢舉結果（%s）", type(e).__name__)
+    except (discord.HTTPException, *CONNECTION_ERRORS) as e:
+        bot_logging.logger.warning("無法回覆申請或檢舉結果（%s）", _error_summary(e))
+
+
+async def _send_to_admins(interaction: discord.Interaction, admin_channel, kind: str, log_name: str,
+                          **message) -> Optional[bool]:
+    """送至管理員頻道。已送達回傳 True，未送出 False，無法確認 None；後兩者會回覆並記錄。"""
+    try:
+        await admin_channel.send(**message)
+        return True
+    except (discord.HTTPException, *CONNECTION_ERRORS) as e:
+        # 連線中斷或 Discord 伺服器錯誤時，訊息可能已經送達。
+        refused = isinstance(e, discord.HTTPException) and not isinstance(e, discord.DiscordServerError)
+        error = _error_summary(e)
+    if refused:
+        await _reply_result(interaction, f"❌ {kind}未送出：無法傳送至管理員頻道，請稍後重試或直接聯絡管理員。")
+        await bot_logging.send_log(f"❌ {log_name}無法送達管理員頻道：{error}", "ERROR")
+        return False
+    await _reply_result(interaction, f"⚠️ 無法確認{kind}是否送達，請先詢問管理員，不要重複送出。")
+    await bot_logging.send_log(f"⚠️ 無法確認{log_name}是否送達管理員頻道：{error}", "ERROR")
+    return None
 
 
 async def dispatch_official_application(
@@ -462,12 +485,8 @@ async def dispatch_official_application(
     embed.set_footer(text="📨 微光鎮｜站務申請與回報系統")
     embed.timestamp = datetime.now(timezone.utc)
 
-    try:
-        await admin_channel.send(embed=embed)
-    except discord.HTTPException as e:
-        await _reply_result(interaction, "❌ 申請未送出：無法傳送至管理員頻道，請稍後重試或直接聯絡管理員。")
-        # 申請可能是匿名的，不記錄送出者。
-        await bot_logging.send_log(f"❌ 站務申請無法送達管理員頻道（{app_type}）：{_error_codes(e)}", "ERROR")
+    # 申請可能是匿名的，未送達的日誌不記錄送出者。
+    if not await _send_to_admins(interaction, admin_channel, "申請", f"站務申請（{app_type}）", embed=embed):
         return
     await _reply_result(interaction, "✅ 您的申請已成功提交，感謝您的支持！")
     log_msg = f"✅ 收到一則站務申請：{app_type}，提交方式：{'匿名' if is_anonymous else '非匿名'}，提交人：{discord_id_display}{submitter_note}"
@@ -480,8 +499,8 @@ async def dispatch_anonymous_report(
     reason: str,
     additional_context: Optional[str] = None,
     attachments: Optional[List[discord.Attachment]] = None
-) -> bool:
-    """將匿名檢舉送至管理員頻道，並處理附件下載。回傳是否已送達。"""
+) -> Optional[bool]:
+    """將匿名檢舉送至管理員頻道，並處理附件下載。回傳值同 _send_to_admins。"""
     admin_channel_id = config.ADMIN_CHANNEL_ID
     if not admin_channel_id:
         await _reply_result(interaction, "❌ 檢舉未送出：未設定管理員頻道ID，請聯絡管理員。")
@@ -515,10 +534,10 @@ async def dispatch_anonymous_report(
     for attachment in attachments or []:
         try:
             files_to_forward.append(await attachment.to_file())
-        except (discord.HTTPException, discord.Forbidden) as fetch_error:
+        except (discord.HTTPException, *CONNECTION_ERRORS) as fetch_error:
             await _reply_result(
                 interaction,
-                f"❌ 檢舉未送出：無法取得附件 `{attachment.filename}`，請稍後重試或改以其他方式提供。\n錯誤：{fetch_error}"
+                f"❌ 檢舉未送出：無法取得附件 `{attachment.filename}`，請稍後重試或改以其他方式提供。\n錯誤：{str(fetch_error) or type(fetch_error).__name__}"
             )
             return False
 
@@ -526,12 +545,9 @@ async def dispatch_anonymous_report(
     if files_to_forward:
         send_kwargs["files"] = files_to_forward
 
-    try:
-        await admin_channel.send(**send_kwargs)
-    except discord.HTTPException as e:
-        await _reply_result(interaction, "❌ 檢舉未送出：無法傳送至管理員頻道，請稍後重試或直接聯絡管理員。")
-        await bot_logging.send_log(f"❌ 匿名檢舉無法送達管理員頻道：{_error_codes(e)}", "ERROR")
-        return False
+    delivered = await _send_to_admins(interaction, admin_channel, "檢舉", "匿名檢舉", **send_kwargs)
+    if not delivered:
+        return delivered
     await _reply_result(interaction, "您的檢舉已匿名送出，管理團隊將會進行處理，感謝您的回報。")
     # 日誌不記錄對象，也不記錄誰開啟 /apply，避免由時間推測檢舉人。
     log_msg = f"⚠️ 收到一則匿名檢舉，附件數量：{len(files_to_forward)}"

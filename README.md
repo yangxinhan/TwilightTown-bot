@@ -237,6 +237,14 @@ Discord API 與資料庫無法共用交易。一般失敗會清理尚未記錄�
 python -m unittest discover -s tests -v
 ```
 
+離線測試不含真實資料庫。部署前可在測試用 MariaDB 驗證遷移、回復與並行鎖定；腳本只使用自己建立的暫存資料庫，不讀取 `.env`：
+
+```bash
+TEST_DB_HOST=127.0.0.1 TEST_DB_USER=root python tests/mariadb_check.py
+```
+
+加上 `--schema-file 檔案` 可改用正式環境的 `schedule` 結構測試，內容為 `SHOW CREATE TABLE` 輸出的 `CREATE TABLE` 敘述。
+
 測試涵蓋課程擁有權判定、資料庫連線池重試、啟動一次性工作、重複接單、接單與婉拒並行、重啟後讀回狀態、權限與期限、資料庫回滾、頻道建立失敗、提交回應遺失與私訊被拒收。匯入 `bot` 不需要 `.env`，也不會建立日誌檔、資料庫連線池或登入 Discord；直接執行 `python bot.py` 才會載入並驗證必要設定、配置日誌與啟動。輔導相關資料表沿用現行 schema；課表需先套用上述 `teacher_id` migration。
 
 部署前請在測試伺服器與測試資料庫驗證：提交申請只出現一則含按鈕的訊息、兩位鎮民同時接單只保留一個輔導頻道、重啟後舊按鈕仍能操作，以及封存後的閱讀／發言權限。離線測試不代表這些外部整合已驗證。
